@@ -24,7 +24,9 @@
 import asyncio
 import json
 import os
+import random
 from collections import defaultdict, deque
+from html import escape as html_escape
 
 import aiohttp
 from aiohttp import web
@@ -63,6 +65,10 @@ AI_API_KEY = os.getenv("AI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
+# Расшифровка голосовых (.текст) — Whisper через тот же ключ Groq
+STT_API_URL = os.getenv("STT_API_URL", "https://api.groq.com/openai/v1/audio/transcriptions")
+STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
+
 # Главные аккаунты (твой Telegram ID, можно несколько через запятую).
 # Их нельзя замутить и заспамить через этого бота, а если такой аккаунт
 # пишет ".размут" или ".стоп" в чате, где на нём мут/спам, — они снимаются.
@@ -94,6 +100,10 @@ HELP_TEXT = (
     ".ии — ИИ ответит по переписке\n"
     ".ии указание — ответ по указанию\n"
     ".ии ответом на сообщение — ответ на него\n"
+    ".текст ответом на голосовое/кружок — расшифровка в чат с ботом\n"
+    ".flip — подбросить монетку\n"
+    ".ban — шуточная выдача бана\n"
+    ".snos — шуточный «снос» аккаунта\n"
     ".хелп — этот список"
 )
 
@@ -111,6 +121,12 @@ START_TEXT = (
     ".ии — ИИ напишет ответ за тебя по переписке\n"
     ".ии указание — например «.ии вежливо откажи»\n"
     ".ии ответом на сообщение — ответ именно на него\n"
+    ".текст ответом на голосовое или кружок — расшифровка придёт сюда, "
+    "собеседник ничего не увидит\n\n"
+    "🎲 Развлечения\n"
+    ".flip — подбросить монетку\n"
+    ".ban — шуточная выдача бана с обратным отсчётом\n"
+    ".snos — шуточный «снос» аккаунта в стиле терминала\n\n"
     ".хелп — список команд\n\n"
     "💬 Чат с ИИ\n"
     "Просто напиши мне любое сообщение здесь — я отвечу.\n"
@@ -167,9 +183,11 @@ async def delete_msg(conn_id: str, msg_id: int) -> None:
 
 
 async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str,
-                   kb: InlineKeyboardMarkup | None = None) -> int:
+                   kb: InlineKeyboardMarkup | None = None,
+                   html: bool = False) -> int:
     """Редактирует сообщение; если нельзя — удаляет и шлёт заново.
     Возвращает id сообщения, в котором теперь стоит текст."""
+    parse_mode = "HTML" if html else None
     try:
         await bot.edit_message_text(
             text=text,
@@ -177,19 +195,25 @@ async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str,
             chat_id=chat_id,
             message_id=msg_id,
             reply_markup=kb,
+            parse_mode=parse_mode,
         )
         return msg_id
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        return await set_text(conn_id, chat_id, msg_id, text, kb, html)
     except Exception:
         await delete_msg(conn_id, msg_id)
         sent = await bot.send_message(
-            chat_id, text, business_connection_id=conn_id, reply_markup=kb
+            chat_id, text, business_connection_id=conn_id,
+            reply_markup=kb, parse_mode=parse_mode,
         )
         return sent.message_id
 
 
 async def replace_text(m: Message, text: str,
-                       kb: InlineKeyboardMarkup | None = None) -> int:
-    return await set_text(m.business_connection_id, m.chat.id, m.message_id, text, kb)
+                       kb: InlineKeyboardMarkup | None = None,
+                       html: bool = False) -> int:
+    return await set_text(m.business_connection_id, m.chat.id, m.message_id, text, kb, html)
 
 
 async def delete_later(conn_id: str, msg_id: int, delay: float) -> None:
@@ -295,6 +319,118 @@ async def ai_reply(m: Message) -> None:
     await set_text(conn_id, chat_id, msg_id, answer[:4000])
 
 
+# ---------- Расшифровка голосовых (.текст) ----------
+async def transcribe(file_id: str, filename: str) -> str:
+    if not AI_API_KEY:
+        return "⚠️ Не задан AI_API_KEY"
+    data = None
+    try:
+        file = await bot.get_file(file_id)
+        buf = await bot.download_file(file.file_path)
+        form = aiohttp.FormData()
+        form.add_field("file", buf.getvalue(), filename=filename)
+        form.add_field("model", STT_MODEL)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                STT_API_URL, data=form,
+                headers={"Authorization": f"Bearer {AI_API_KEY}"},
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as r:
+                data = await r.json(content_type=None)
+        return (data.get("text") or "").strip() or "🤷 Речь не распознана"
+    except Exception as e:
+        err = data.get("error") if isinstance(data, dict) and data.get("error") else e
+        return f"⚠️ Ошибка расшифровки: {err}"
+
+
+async def text_cmd(m: Message) -> None:
+    """.текст ответом на голосовое/кружок — расшифровка уходит владельцу в чат с ботом."""
+    conn_id = m.business_connection_id
+    await delete_msg(conn_id, m.message_id)   # собеседник ничего не увидит
+    owner_id = await get_owner_id(conn_id)
+    r = m.reply_to_message
+    media = None
+    if r:
+        if r.voice:
+            media = (r.voice.file_id, "voice.ogg")
+        elif r.video_note:
+            media = (r.video_note.file_id, "video.mp4")
+        elif r.audio:
+            media = (r.audio.file_id, r.audio.file_name or "audio.mp3")
+        elif r.video:
+            media = (r.video.file_id, "video.mp4")
+    try:
+        if not media:
+            await bot.send_message(owner_id, "⚠️ Напиши .текст ответом на голосовое или кружок")
+            return
+        text = await transcribe(*media)
+        who = m.chat.full_name or "собеседника"
+        for part in split_text(f"📝 Расшифровка ({who}):\n\n{text}"):
+            await bot.send_message(owner_id, part)
+    except Exception as e:
+        # Бот не может написать, если владелец ни разу не нажал /start в чате с ним
+        print("Не удалось отправить расшифровку владельцу:", e)
+
+
+# ---------- Развлечения (.flip, .ban, .snos) ----------
+async def animate(m: Message, frames: list[str], delay: float = 1.0) -> None:
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    msg_id = await replace_text(m, frames[0], html=True)
+    for frame in frames[1:]:
+        await asyncio.sleep(delay)
+        msg_id = await set_text(conn_id, chat_id, msg_id, frame, html=True)
+
+
+def target_name(m: Message) -> str:
+    name = f"@{m.chat.username}" if m.chat.username else (m.chat.full_name or "пользователь")
+    return html_escape(name)
+
+
+async def flip_cmd(m: Message) -> None:
+    result = random.choice(["🦅 Орёл!", "🪙 Решка!"])
+    await animate(m, [
+        "🪙 Подбрасываю монетку...",
+        "🪙 Монетка в воздухе...",
+        "🪙 Падает...",
+        f"Выпало: <b>{result}</b>",
+    ], delay=0.8)
+
+
+async def ban_cmd(m: Message) -> None:
+    name = target_name(m)
+    await animate(m, [
+        f"🔨 Выдача бана {name}...",
+        "⏳ Бан через <b>3</b>...",
+        "⏳ Бан через <b>2</b>...",
+        "⏳ Бан через <b>1</b>...",
+        f"⛔ <b>{name} забанен навсегда!</b>",
+    ], delay=1.0)
+
+
+async def snos_cmd(m: Message) -> None:
+    name = target_name(m)
+
+    def term(lines: list[str]) -> str:
+        return "<pre>" + "\n".join(lines) + "</pre>"
+
+    bar = lambda p: "▓" * (p // 10) + "░" * (10 - p // 10) + f" {p}%"
+    base = [f"$ snos --target {name}"]
+    steps = [
+        base + ["[*] Подключение к серверу..."],
+        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта..."],
+        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
+                "[*] Снос " + bar(10)],
+        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
+                "[*] Снос " + bar(40)],
+        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
+                "[*] Снос " + bar(70)],
+        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
+                "[*] Снос " + bar(100), "[✓] Аккаунт снесён"],
+    ]
+    frames = [term(s) for s in steps]
+    await animate(m, frames, delay=1.0)
+
+
 # ---------- Бизнес-обработчики ----------
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection) -> None:
@@ -338,6 +474,14 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(delete_later(conn_id, msg_id, HELP_TTL))
         elif cmd == ".ии" or cmd.startswith(".ии ") or cmd == ".ai" or cmd.startswith(".ai "):
             await ai_reply(m)
+        elif cmd in {".текст", ".text"}:
+            await text_cmd(m)
+        elif cmd in {".flip", ".монетка"}:
+            asyncio.create_task(flip_cmd(m))
+        elif cmd in {".ban", ".бан"}:
+            asyncio.create_task(ban_cmd(m))
+        elif cmd in {".snos", ".снос"}:
+            asyncio.create_task(snos_cmd(m))
         return
 
     # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
