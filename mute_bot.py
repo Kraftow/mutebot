@@ -429,12 +429,74 @@ async def text_cmd(m: Message) -> None:
 
 
 # ---------- Развлечения (.flip, .ban, .snos) ----------
-async def animate(m: Message, frames: list[str], delay: float = 1.0) -> None:
+async def animate(m: Message, frames: list[str], delay: float = 1.0) -> int:
+    """Проигрывает кадры в сообщении. Возвращает id итогового сообщения."""
     conn_id, chat_id = m.business_connection_id, m.chat.id
     msg_id = await replace_text(m, frames[0], html=True)
     for frame in frames[1:]:
         await asyncio.sleep(delay)
         msg_id = await set_text(conn_id, chat_id, msg_id, frame, html=True)
+    return msg_id
+
+
+def result_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=RESULT_BUTTON, callback_data="joke")
+    ]])
+
+
+async def show_joke(m: Message, msg_id: int) -> None:
+    """После загрузки добавляет кнопку «Посмотреть результат».
+    Нажатие показывает всплывающее окно «ШУТКА!» и большую надпись."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    await asyncio.sleep(JOKE_PAUSE)
+    try:
+        await bot.edit_message_reply_markup(
+            business_connection_id=conn_id, chat_id=chat_id,
+            message_id=msg_id, reply_markup=result_kb(),
+        )
+    except Exception:
+        # не вышло прикрепить кнопку — просто показываем надпись
+        await set_text(conn_id, chat_id, msg_id, JOKE_FRAME, html=True)
+        return
+    if JOKE_AUTO_AFTER > 0:   # если кнопку так и не нажали — раскрываем сами
+        await asyncio.sleep(JOKE_AUTO_AFTER)
+        if (conn_id, chat_id, msg_id) not in jokes_revealed:
+            await reveal_joke(conn_id, chat_id, msg_id)
+
+
+jokes_revealed: set[tuple[str, int, int]] = set()
+
+
+async def reveal_joke(conn_id: str, chat_id: int, msg_id: int) -> None:
+    jokes_revealed.add((conn_id, chat_id, msg_id))
+    try:
+        await bot.edit_message_text(
+            text=JOKE_FRAME, business_connection_id=conn_id, chat_id=chat_id,
+            message_id=msg_id, parse_mode="HTML",
+        )
+        mark_touched(conn_id, msg_id)
+    except Exception:
+        pass
+
+
+# Финальный кадр для .ban и .snos — большая надпись «ШУТКА!»
+_JOKE_ART = "\n".join([
+    "█ █ █ █   █ █████ █  █  ███  █",
+    "█ █ █  █ █    █   █ █  █   █ █",
+    "█ █ █   █     █   ██   █████ █",
+    "█ █ █   █     █   █ █  █   █  ",
+    "█████   █     █   █  █ █   █ █",
+])
+JOKE_FRAME = (
+    "<pre>" + _JOKE_ART + "</pre>\n"
+    "😂😂😂 <b>ШУТКА!</b> 😂😂😂\n"
+    "С твоим аккаунтом всё в порядке 😉"
+)
+JOKE_PAUSE = 1.5     # пауза после загрузки до появления кнопки, сек
+RESULT_BUTTON = "📄 Посмотреть результат"
+JOKE_POPUP = "😂 ШУТКА! 😂\n\nС твоим аккаунтом всё в порядке 😉"   # до 200 символов
+JOKE_AUTO_AFTER = 0  # через сколько сек раскрыть шутку без нажатия (0 — никогда)
 
 
 def target_name(m: Message) -> str:
@@ -458,7 +520,8 @@ async def ban_cmd(m: Message) -> None:
     frames = [f"🔨 Выдача бана {name}...\n⏳ Бан через <b>{s}</b> сек."
               for s in range(BAN_SECONDS, 0, -1)]
     frames.append(f"⛔ <b>{name} забанен навсегда!</b>")
-    await animate(m, frames, delay=1.0)
+    msg_id = await animate(m, frames, delay=1.0)
+    await show_joke(m, msg_id)
 
 
 async def snos_cmd(m: Message) -> None:
@@ -483,7 +546,8 @@ async def snos_cmd(m: Message) -> None:
 
     frames = [term(s) for s in steps]
     # растягиваем анимацию ровно на SNOS_SECONDS
-    await animate(m, frames, delay=SNOS_SECONDS / (len(frames) - 1))
+    msg_id = await animate(m, frames, delay=SNOS_SECONDS / (len(frames) - 1))
+    await show_joke(m, msg_id)
 
 
 # ---------- Удалённые и изменённые сообщения ----------
@@ -727,6 +791,17 @@ async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
                     await bot.send_message(owner_id, part)
         except Exception as e:
             print("Не удалось отправить удалённое сообщение владельцу:", e)
+
+
+# ---------- Кнопка «Посмотреть результат» ----------
+@dp.callback_query(F.data == "joke")
+async def on_joke_button(cq: CallbackQuery) -> None:
+    # Настоящее всплывающее окно Telegram у того, кто нажал
+    await cq.answer(JOKE_POPUP, show_alert=True)
+    msg = cq.message
+    conn_id = getattr(msg, "business_connection_id", None) if msg else None
+    if conn_id:
+        await reveal_joke(conn_id, msg.chat.id, msg.message_id)
 
 
 # ---------- Кнопка «Размутить» ----------
