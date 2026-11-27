@@ -195,6 +195,41 @@ def save_db() -> None:
 
 muted: dict[str, list[int]] = load_db()   # business_connection_id -> [chat_id, ...]
 
+# Известные пользователи бота — чтобы уведомлять админов только о новых
+USERS_FILE = "users.json"
+
+
+def load_users() -> dict:
+    try:
+        with open(USERS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+            return {"chat": set(data.get("chat", [])), "conn": set(data.get("conn", []))}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"chat": set(), "conn": set()}
+
+
+def save_users() -> None:
+    with open(USERS_FILE, "w", encoding="utf-8") as f:
+        json.dump({k: sorted(v) for k, v in known_users.items()}, f)
+
+
+known_users: dict[str, set[int]] = load_users()   # chat — писали боту, conn — подключили бота
+
+
+async def notify_new_user(user, kind: str, text: str) -> None:
+    """Шлёт админам уведомление о новом пользователе (один раз на человека)."""
+    if user is None or user.is_bot or user.id in ADMIN_IDS or user.id in known_users[kind]:
+        return
+    known_users[kind].add(user.id)
+    save_users()
+    uname = f"@{user.username}" if user.username else "нет username"
+    msg = f"{text}\n\n👤 {user.full_name}\n🔗 {uname}\n🆔 {user.id}"
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, msg)
+        except Exception as e:
+            print("Не удалось уведомить админа:", e)
+
 
 # ---------- Вспомогательное ----------
 async def get_owner_id(conn_id: str) -> int:
@@ -227,8 +262,10 @@ def is_bot_message(m: Message) -> bool:
     return bool(m.from_user) and (m.from_user.is_bot or m.from_user.id == bot.id)
 
 
-async def delete_msg(conn_id: str, msg_id: int) -> None:
-    mark_touched(conn_id, msg_id)
+async def delete_msg(conn_id: str, msg_id: int, chat_id: int | None = None) -> None:
+    mark_touched(conn_id, msg_id)          # помечаем ДО удаления, чтобы не было гонки
+    if chat_id is not None:
+        msg_cache.pop((conn_id, chat_id, msg_id), None)
     try:
         await bot.delete_business_messages(
             business_connection_id=conn_id, message_ids=[msg_id]
@@ -244,6 +281,7 @@ async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str,
     Возвращает id сообщения, в котором теперь стоит текст."""
     parse_mode = "HTML" if html else None
     mark_touched(conn_id, msg_id)
+    msg_cache.pop((conn_id, chat_id, msg_id), None)
     try:
         await bot.edit_message_text(
             text=text,
@@ -311,7 +349,7 @@ async def spam_worker(conn_id: str, chat_id: int, count: int, text: str) -> None
 async def start_spam(m: Message) -> None:
     """Формат: .спам 10 текст сообщения"""
     parts = (m.text or "").split(maxsplit=2)
-    await delete_msg(m.business_connection_id, m.message_id)
+    await delete_msg(m.business_connection_id, m.message_id, m.chat.id)
     if len(parts) < 3 or not parts[1].isdigit():
         return
     count = min(int(parts[1]), SPAM_MAX)
@@ -402,7 +440,7 @@ async def transcribe(file_id: str, filename: str) -> str:
 async def text_cmd(m: Message) -> None:
     """.текст ответом на голосовое/кружок — расшифровка уходит владельцу в чат с ботом."""
     conn_id = m.business_connection_id
-    await delete_msg(conn_id, m.message_id)   # собеседник ничего не увидит
+    await delete_msg(conn_id, m.message_id, m.chat.id)   # собеседник ничего не увидит
     owner_id = await get_owner_id(conn_id)
     r = m.reply_to_message
     media = None
@@ -447,56 +485,22 @@ def result_kb() -> InlineKeyboardMarkup:
 
 async def show_joke(m: Message, msg_id: int) -> None:
     """После загрузки добавляет кнопку «Посмотреть результат».
-    Нажатие показывает всплывающее окно «ШУТКА!» и большую надпись."""
+    Нажатие показывает только всплывающее окно, сообщение не меняется."""
     conn_id, chat_id = m.business_connection_id, m.chat.id
     await asyncio.sleep(JOKE_PAUSE)
+    mark_touched(conn_id, msg_id)   # правка кнопки — это тоже действие бота
     try:
         await bot.edit_message_reply_markup(
             business_connection_id=conn_id, chat_id=chat_id,
             message_id=msg_id, reply_markup=result_kb(),
         )
     except Exception:
-        # не вышло прикрепить кнопку — просто показываем надпись
-        await set_text(conn_id, chat_id, msg_id, JOKE_FRAME, html=True)
-        return
-    if JOKE_AUTO_AFTER > 0:   # если кнопку так и не нажали — раскрываем сами
-        await asyncio.sleep(JOKE_AUTO_AFTER)
-        if (conn_id, chat_id, msg_id) not in jokes_revealed:
-            await reveal_joke(conn_id, chat_id, msg_id)
-
-
-jokes_revealed: set[tuple[str, int, int]] = set()
-
-
-async def reveal_joke(conn_id: str, chat_id: int, msg_id: int) -> None:
-    jokes_revealed.add((conn_id, chat_id, msg_id))
-    try:
-        await bot.edit_message_text(
-            text=JOKE_FRAME, business_connection_id=conn_id, chat_id=chat_id,
-            message_id=msg_id, parse_mode="HTML",
-        )
-        mark_touched(conn_id, msg_id)
-    except Exception:
         pass
 
 
-# Финальный кадр для .ban и .snos — большая надпись «ШУТКА!»
-_JOKE_ART = "\n".join([
-    "█ █ █ █   █ █████ █  █  ███  █",
-    "█ █ █  █ █    █   █ █  █   █ █",
-    "█ █ █   █     █   ██   █████ █",
-    "█ █ █   █     █   █ █  █   █  ",
-    "█████   █     █   █  █ █   █ █",
-])
-JOKE_FRAME = (
-    "<pre>" + _JOKE_ART + "</pre>\n"
-    "😂😂😂 <b>ШУТКА!</b> 😂😂😂\n"
-    "С твоим аккаунтом всё в порядке 😉"
-)
 JOKE_PAUSE = 1.5     # пауза после загрузки до появления кнопки, сек
 RESULT_BUTTON = "📄 Посмотреть результат"
-JOKE_POPUP = "Ваш аккаунт заморожен!❌\n\nТвой аккаунт удален навсегда!"   # до 200 символов
-JOKE_AUTO_AFTER = 0  # через сколько сек раскрыть шутку без нажатия (0 — никогда)
+JOKE_POPUP = "😂 ШУТКА! 😂\n\nС твоим аккаунтом всё в порядке 😉"   # до 200 символов
 
 
 def target_name(m: Message) -> str:
@@ -600,10 +604,12 @@ async def notify_edit(m: Message) -> None:
     key = (m.business_connection_id, m.chat.id, m.message_id)
     saved = msg_cache.get(key)
     new_text = m.text or m.caption or ""
-    if not SAVE_DELETED or not saved or saved["text"] == new_text:
+    if not SAVE_DELETED or not saved:
         return
     if (m.business_connection_id, m.message_id) in bot_touched:
         saved["text"] = new_text   # изменил бот — молча обновляем
+        return
+    if saved["text"] == new_text:
         return
     old_text = saved["text"]
     saved["text"] = new_text
@@ -670,6 +676,8 @@ async def rates_cmd(m: Message) -> None:
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection) -> None:
     owners[conn.id] = conn.user.id
+    if conn.is_enabled:
+        await notify_new_user(conn.user, "conn", "🔌 Новый пользователь подключил бота в «Автоматизации чатов»")
 
 
 async def handle(m: Message, is_new: bool) -> None:
@@ -680,8 +688,8 @@ async def handle(m: Message, is_new: bool) -> None:
 
     # Сообщения, которые отправил сам бот (спам, ответы ИИ, анимации):
     # не сохраняем, не уведомляем и не выполняем как команды
-    if is_bot_message(m):
-        if is_new and text and not text.startswith("."):
+    if is_bot_message(m) or (not is_new and (conn_id, m.message_id) in bot_touched):
+        if is_bot_message(m) and is_new and text and not text.startswith("."):
             history[(conn_id, m.chat.id)].append(("me", text))
         return
 
@@ -717,7 +725,7 @@ async def handle(m: Message, is_new: bool) -> None:
             task = spam_tasks.pop((conn_id, m.chat.id), None)
             if task:
                 task.cancel()
-            await delete_msg(conn_id, m.message_id)
+            await delete_msg(conn_id, m.message_id, m.chat.id)
         elif cmd in HELP_CMDS:
             msg_id = await replace_text(m, HELP_TEXT)
             asyncio.create_task(delete_later(conn_id, msg_id, HELP_TTL))
@@ -732,7 +740,7 @@ async def handle(m: Message, is_new: bool) -> None:
         elif cmd in {".snos", ".снос"}:
             asyncio.create_task(snos_cmd(m))
         elif cmd in DICE_CMDS:
-            await delete_msg(conn_id, m.message_id)
+            await delete_msg(conn_id, m.message_id, m.chat.id)
             await bot.send_dice(m.chat.id, emoji=DICE_CMDS[cmd],
                                 business_connection_id=conn_id)
         elif cmd.startswith(".type ") or cmd.startswith(".печать "):
@@ -745,7 +753,7 @@ async def handle(m: Message, is_new: bool) -> None:
     if m.from_user and m.from_user.id in ADMIN_IDS:
         cmd = text.lower()
         if cmd in UNMUTE_CMDS or cmd in STOP_CMDS:
-            await delete_msg(conn_id, m.message_id)
+            await delete_msg(conn_id, m.message_id, m.chat.id)
             task = spam_tasks.pop((conn_id, m.chat.id), None)
             if task:
                 task.cancel()
@@ -758,7 +766,7 @@ async def handle(m: Message, is_new: bool) -> None:
 
     # Сообщение от собеседника в замученном чате — удаляем
     if m.chat.id in chats:
-        await delete_msg(conn_id, m.message_id)
+        await delete_msg(conn_id, m.message_id, m.chat.id)
 
 
 @dp.business_message()
@@ -796,12 +804,8 @@ async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
 # ---------- Кнопка «Посмотреть результат» ----------
 @dp.callback_query(F.data == "joke")
 async def on_joke_button(cq: CallbackQuery) -> None:
-    # Настоящее всплывающее окно Telegram у того, кто нажал
+    # Только всплывающее окно Telegram, само сообщение не меняется
     await cq.answer(JOKE_POPUP, show_alert=True)
-    msg = cq.message
-    conn_id = getattr(msg, "business_connection_id", None) if msg else None
-    if conn_id:
-        await reveal_joke(conn_id, msg.chat.id, msg.message_id)
 
 
 # ---------- Кнопка «Размутить» ----------
@@ -825,6 +829,13 @@ async def on_unmute_button(cq: CallbackQuery) -> None:
 
 
 # ---------- Чат с самим ботом ----------
+@dp.message.outer_middleware()
+async def new_user_middleware(handler, event: Message, data: dict):
+    if event.chat.type == "private":
+        asyncio.create_task(notify_new_user(event.from_user, "chat", "🆕 Новый пользователь бота"))
+    return await handler(event, data)
+
+
 @dp.message(CommandStart(), F.chat.type == "private")
 async def on_start(m: Message) -> None:
     await m.answer(START_TEXT)
