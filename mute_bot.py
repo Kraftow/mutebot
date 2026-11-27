@@ -203,9 +203,9 @@ def load_users() -> dict:
     try:
         with open(USERS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-            return {"chat": set(data.get("chat", [])), "conn": set(data.get("conn", []))}
+            return {k: set(data.get(k, [])) for k in ("chat", "conn", "owners")}
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"chat": set(), "conn": set()}
+        return {"chat": set(), "conn": set(), "owners": set()}
 
 
 def save_users() -> None:
@@ -214,6 +214,7 @@ def save_users() -> None:
 
 
 known_users: dict[str, set[int]] = load_users()   # chat — писали боту, conn — подключили бота
+# owners — все, кто подключал бота (их сообщения в чужих подключениях не сохраняем)
 
 
 async def notify_new_user(user, kind: str, text: str) -> None:
@@ -236,6 +237,9 @@ async def get_owner_id(conn_id: str) -> int:
     if conn_id not in owners:
         conn = await bot.get_business_connection(conn_id)
         owners[conn_id] = conn.user.id
+    if owners[conn_id] not in known_users["owners"]:
+        known_users["owners"].add(owners[conn_id])
+        save_users()
     return owners[conn_id]
 
 
@@ -676,6 +680,8 @@ async def rates_cmd(m: Message) -> None:
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection) -> None:
     owners[conn.id] = conn.user.id
+    known_users["owners"].add(conn.user.id)
+    save_users()
     if conn.is_enabled:
         await notify_new_user(conn.user, "conn", "🔌 Новый пользователь подключил бота в «Автоматизации чатов»")
 
@@ -698,10 +704,12 @@ async def handle(m: Message, is_new: bool) -> None:
         history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text))
 
     # Сохранение сообщений собеседника (чтобы показать удалённые/изменённые)
-    # Только сообщения самого собеседника (в личке его id равен id чата);
-    # всё, что написано от имени владельца или ботом, не сохраняем
+    # Не сохраняем сообщения тех, кто сам подключал бота: если двое с ботом
+    # переписываются, их анимации и команды видны в чужом подключении как
+    # «изменённые/удалённые» сообщения собеседника
     if (not is_owner and m.chat.id not in chats
-            and m.from_user and m.from_user.id == m.chat.id):
+            and m.from_user and m.from_user.id not in known_users["owners"]
+            and m.from_user.id not in owners.values()):
         if is_new:
             cache_message(m)
         else:
