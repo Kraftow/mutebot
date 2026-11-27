@@ -500,7 +500,7 @@ async def show_joke(m: Message, msg_id: int) -> None:
 
 JOKE_PAUSE = 1.5     # пауза после загрузки до появления кнопки, сек
 RESULT_BUTTON = "📄 Посмотреть результат"
-JOKE_POPUP = "Ваш аккаунт заморожен!❌\n\nТаой аккаунт удален навсегда!"   # до 200 символов
+JOKE_POPUP = "😂 ШУТКА! 😂\n\nС твоим аккаунтом всё в порядке 😉"   # до 200 символов
 
 
 def target_name(m: Message) -> str:
@@ -698,7 +698,10 @@ async def handle(m: Message, is_new: bool) -> None:
         history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text))
 
     # Сохранение сообщений собеседника (чтобы показать удалённые/изменённые)
-    if not is_owner and m.chat.id not in chats:
+    # Только сообщения самого собеседника (в личке его id равен id чата);
+    # всё, что написано от имени владельца или ботом, не сохраняем
+    if (not is_owner and m.chat.id not in chats
+            and m.from_user and m.from_user.id == m.chat.id):
         if is_new:
             cache_message(m)
         else:
