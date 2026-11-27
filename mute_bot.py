@@ -25,7 +25,7 @@ import asyncio
 import json
 import os
 import random
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from html import escape as html_escape
 
 import aiohttp
@@ -36,6 +36,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BusinessConnection,
+    BusinessMessagesDeleted,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -61,6 +62,32 @@ SPAM_DELAY = 0.7     # пауза между сообщениями, сек (м�
 HELP_TTL = 20        # через сколько секунд удалить список команд
 BAN_SECONDS = 15     # длительность отсчёта в .ban
 SNOS_SECONDS = 20    # длительность анимации .snos
+
+# Удалённые/изменённые сообщения собеседников присылаются тебе в чат с ботом
+SAVE_DELETED = os.getenv("SAVE_DELETED", "1") == "1"
+CACHE_SIZE = 5000    # сколько последних сообщений держать в памяти
+
+# .type — эффект печатания
+TYPE_FRAMES = 15     # максимум кадров
+TYPE_DELAY = 0.4     # пауза между кадрами, сек
+
+# .кубик и другие анимированные эмодзи Telegram
+DICE_CMDS = {
+    ".кубик": "🎲", ".dice": "🎲",
+    ".дартс": "🎯", ".darts": "🎯",
+    ".боулинг": "🎳", ".bowling": "🎳",
+    ".баскет": "🏀", ".basket": "🏀",
+    ".футбол": "⚽", ".football": "⚽",
+    ".слоты": "🎰", ".slots": "🎰",
+}
+
+# .курс — какие валюты и монеты показывать
+FIAT_BASE = os.getenv("FIAT_BASE", "UAH")          # в какой валюте показывать
+FIAT_LIST = ["USD", "EUR", "PLN", "GBP"]
+CRYPTO_LIST = {                                     # id на CoinGecko -> подпись
+    "bitcoin": "BTC", "ethereum": "ETH",
+    "the-open-network": "TON", "solana": "SOL",
+}
 
 AI_API_URL = os.getenv("AI_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 AI_API_KEY = os.getenv("AI_API_KEY")
@@ -106,6 +133,9 @@ HELP_TEXT = (
     ".flip — подбросить монетку\n"
     ".ban — шуточная выдача бана\n"
     ".snos — шуточный «снос» аккаунта\n"
+    ".кубик .дартс .боулинг .баскет .футбол .слоты — игры\n"
+    ".type текст — эффект печатания\n"
+    ".курс — курсы валют и крипты\n"
     ".хелп — этот список"
 )
 
@@ -128,7 +158,12 @@ START_TEXT = (
     "🎲 Развлечения\n"
     ".flip — подбросить монетку\n"
     ".ban — шуточная выдача бана с обратным отсчётом\n"
-    ".snos — шуточный «снос» аккаунта в стиле терминала\n\n"
+    ".snos — шуточный «снос» аккаунта в стиле терминала\n"
+    ".кубик, .дартс, .боулинг, .баскет, .футбол, .слоты — анимированные игры\n"
+    ".type текст — текст появляется по буквам\n\n"
+    "🛠 Полезное\n"
+    ".курс — курсы валют и криптовалют\n"
+    "🗑 Если собеседник удалит или изменит сообщение — я пришлю тебе сюда оригинал\n\n"
     ".хелп — список команд\n\n"
     "💬 Чат с ИИ\n"
     "Просто напиши мне любое сообщение здесь — я отвечу.\n"
@@ -432,6 +467,119 @@ async def snos_cmd(m: Message) -> None:
     await animate(m, frames, delay=SNOS_SECONDS / (len(frames) - 1))
 
 
+# ---------- Удалённые и изменённые сообщения ----------
+msg_cache: OrderedDict = OrderedDict()   # (conn_id, chat_id, msg_id) -> данные
+
+
+def extract_media(m: Message) -> tuple[str | None, str | None]:
+    if m.photo:
+        return "photo", m.photo[-1].file_id
+    for kind in ("video", "voice", "video_note", "audio", "document", "animation", "sticker"):
+        obj = getattr(m, kind, None)
+        if obj:
+            return kind, obj.file_id
+    return None, None
+
+
+def cache_message(m: Message) -> None:
+    if not SAVE_DELETED:
+        return
+    kind, file_id = extract_media(m)
+    text = m.text or m.caption or ""
+    if not text and not kind:
+        return
+    msg_cache[(m.business_connection_id, m.chat.id, m.message_id)] = {
+        "name": m.from_user.full_name if m.from_user else "Собеседник",
+        "text": text, "kind": kind, "file_id": file_id,
+    }
+    while len(msg_cache) > CACHE_SIZE:
+        msg_cache.popitem(last=False)
+
+
+async def send_media(chat_id: int, kind: str, file_id: str, caption: str) -> None:
+    senders = {
+        "photo": bot.send_photo, "video": bot.send_video, "voice": bot.send_voice,
+        "audio": bot.send_audio, "document": bot.send_document,
+        "animation": bot.send_animation,
+    }
+    if kind in senders:
+        await senders[kind](chat_id, file_id, caption=caption[:1024])
+        return
+    # Кружки и стикеры не поддерживают подпись — шлём текст отдельно
+    await bot.send_message(chat_id, caption[:4000])
+    if kind == "video_note":
+        await bot.send_video_note(chat_id, file_id)
+    elif kind == "sticker":
+        await bot.send_sticker(chat_id, file_id)
+
+
+async def notify_edit(m: Message) -> None:
+    key = (m.business_connection_id, m.chat.id, m.message_id)
+    saved = msg_cache.get(key)
+    new_text = m.text or m.caption or ""
+    if not SAVE_DELETED or not saved or saved["text"] == new_text:
+        return
+    old_text = saved["text"]
+    saved["text"] = new_text
+    try:
+        owner_id = await get_owner_id(m.business_connection_id)
+        msg = (f"✏️ {saved['name']} изменил(а) сообщение\n\n"
+               f"Было:\n{old_text or '—'}\n\nСтало:\n{new_text or '—'}")
+        for part in split_text(msg):
+            await bot.send_message(owner_id, part)
+    except Exception as e:
+        print("Не удалось отправить изменение владельцу:", e)
+
+
+# ---------- Эффект печатания (.type) ----------
+async def type_cmd(m: Message) -> None:
+    text = (m.text or "").split(maxsplit=1)[1]
+    step = max(1, len(text) // TYPE_FRAMES)        # не больше ~TYPE_FRAMES кадров
+    frames = [html_escape(text[:i]) + "▌" for i in range(step, len(text), step)]
+    frames.append(html_escape(text))
+    await animate(m, frames, delay=TYPE_DELAY)
+
+
+# ---------- Курсы валют и крипты (.курс) ----------
+async def fetch_json(url: str) -> dict:
+    async with aiohttp.ClientSession() as s:
+        async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            return await r.json(content_type=None)
+
+
+def fmt(x: float) -> str:
+    return f"{x:,.2f}".replace(",", " ")
+
+
+async def rates_cmd(m: Message) -> None:
+    msg_id = await replace_text(m, "💱 Загружаю курсы...")
+    lines = ["💱 <b>Курсы</b>\n"]
+    try:
+        fx = (await fetch_json("https://open.er-api.com/v6/latest/USD"))["rates"]
+        base = fx[FIAT_BASE]
+        for cur in FIAT_LIST:
+            if cur in fx and cur != FIAT_BASE:
+                lines.append(f"{cur} → {FIAT_BASE}: <b>{fmt(base / fx[cur])}</b>")
+    except Exception:
+        lines.append("⚠️ Валюты недоступны")
+    lines.append("")
+    try:
+        ids = ",".join(CRYPTO_LIST)
+        cg = await fetch_json(
+            f"https://api.coingecko.com/api/v3/simple/price?ids={ids}"
+            "&vs_currencies=usd&include_24hr_change=true"
+        )
+        for cid, label in CRYPTO_LIST.items():
+            if cid in cg:
+                price = cg[cid]["usd"]
+                ch = cg[cid].get("usd_24h_change") or 0
+                arrow = "🟢" if ch >= 0 else "🔴"
+                lines.append(f"{label}: <b>${fmt(price)}</b> {arrow} {ch:+.1f}%")
+    except Exception:
+        lines.append("⚠️ Крипта недоступна")
+    await set_text(m.business_connection_id, m.chat.id, msg_id, "\n".join(lines), html=True)
+
+
 # ---------- Бизнес-обработчики ----------
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection) -> None:
@@ -447,6 +595,13 @@ async def handle(m: Message, is_new: bool) -> None:
     # Запоминаем переписку для ИИ (команды и удаляемые сообщения не пишем)
     if is_new and text and not text.startswith(".") and (is_owner or m.chat.id not in chats):
         history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text))
+
+    # Сохранение сообщений собеседника (чтобы показать удалённые/изменённые)
+    if not is_owner and m.chat.id not in chats:
+        if is_new:
+            cache_message(m)
+        else:
+            await notify_edit(m)
 
     if is_owner:
         cmd = text.lower()
@@ -483,6 +638,14 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(ban_cmd(m))
         elif cmd in {".snos", ".снос"}:
             asyncio.create_task(snos_cmd(m))
+        elif cmd in DICE_CMDS:
+            await delete_msg(conn_id, m.message_id)
+            await bot.send_dice(m.chat.id, emoji=DICE_CMDS[cmd],
+                                business_connection_id=conn_id)
+        elif cmd.startswith(".type ") or cmd.startswith(".печать "):
+            asyncio.create_task(type_cmd(m))
+        elif cmd in {".курс", ".kurs", ".rates"}:
+            asyncio.create_task(rates_cmd(m))
         return
 
     # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
@@ -513,6 +676,28 @@ async def on_business_message(m: Message) -> None:
 @dp.edited_business_message()
 async def on_business_edited(m: Message) -> None:
     await handle(m, is_new=False)
+
+
+@dp.deleted_business_messages()
+async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
+    if not SAVE_DELETED:
+        return
+    conn_id = event.business_connection_id
+    owner_id = await get_owner_id(conn_id)
+    for msg_id in event.message_ids:
+        saved = msg_cache.pop((conn_id, event.chat.id, msg_id), None)
+        if not saved:
+            continue
+        head = f"🗑 {saved['name']} удалил(а) сообщение"
+        try:
+            if saved["kind"]:
+                caption = head + (f":\n\n{saved['text']}" if saved["text"] else "")
+                await send_media(owner_id, saved["kind"], saved["file_id"], caption)
+            elif saved["text"]:
+                for part in split_text(f"{head}:\n\n{saved['text']}"):
+                    await bot.send_message(owner_id, part)
+        except Exception as e:
+            print("Не удалось отправить удалённое сообщение владельцу:", e)
 
 
 # ---------- Кнопка «Размутить» ----------
