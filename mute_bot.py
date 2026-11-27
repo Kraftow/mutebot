@@ -504,7 +504,7 @@ async def show_joke(m: Message, msg_id: int) -> None:
 
 JOKE_PAUSE = 1.5     # пауза после загрузки до появления кнопки, сек
 RESULT_BUTTON = "📄 Посмотреть результат"
-JOKE_POPUP = "😂 ШУТКА! 😂\n\nС твоим аккаунтом всё в порядке 😉"   # до 200 символов
+JOKE_POPUP = "Ваш аккаунт заморожен!❌\n\nТвой аккаунт удален навсегда!"   # до 200 символов
 
 
 def target_name(m: Message) -> str:
