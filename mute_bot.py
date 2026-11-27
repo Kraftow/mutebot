@@ -63,6 +63,13 @@ AI_API_KEY = os.getenv("AI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
+# Главные аккаунты (твой Telegram ID, можно несколько через запятую).
+# Их нельзя замутить и заспамить через этого бота, а если такой аккаунт
+# пишет ".размут" или ".стоп" в чате, где на нём мут/спам, — они снимаются.
+# Свой ID можно узнать командой /id в чате с ботом.
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+PROTECTED_TEXT = "⛔ Этого пользователя нельзя замутить или заспамить"
+
 # True — с ИИ в чате с ботом может говорить кто угодно (тратит твой лимит API).
 # False — только те, кто подключил бота в «Автоматизации чатов».
 AI_CHAT_FOR_ALL = os.getenv("AI_CHAT_FOR_ALL", "1") == "1"
@@ -306,6 +313,13 @@ async def handle(m: Message, is_new: bool) -> None:
 
     if is_owner:
         cmd = text.lower()
+        # Главный аккаунт нельзя замутить или заспамить
+        if m.chat.id in ADMIN_IDS and (
+            cmd in MUTE_CMDS or cmd.startswith(".спам") or cmd.startswith(".spam")
+        ):
+            msg_id = await replace_text(m, PROTECTED_TEXT)
+            asyncio.create_task(delete_later(conn_id, msg_id, 5))
+            return
         if cmd in MUTE_CMDS:
             set_muted(conn_id, m.chat.id, True)
             await replace_text(m, MUTE_TEXT, unmute_kb(m.chat.id))
@@ -324,6 +338,21 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(delete_later(conn_id, msg_id, HELP_TTL))
         elif cmd == ".ии" or cmd.startswith(".ии ") or cmd == ".ai" or cmd.startswith(".ai "):
             await ai_reply(m)
+        return
+
+    # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
+    if m.from_user and m.from_user.id in ADMIN_IDS:
+        cmd = text.lower()
+        if cmd in UNMUTE_CMDS or cmd in STOP_CMDS:
+            await delete_msg(conn_id, m.message_id)
+            task = spam_tasks.pop((conn_id, m.chat.id), None)
+            if task:
+                task.cancel()
+            if m.chat.id in chats:
+                set_muted(conn_id, m.chat.id, False)
+                await bot.send_message(m.chat.id, UNMUTE_TEXT, business_connection_id=conn_id)
+        elif m.chat.id in chats:
+            set_muted(conn_id, m.chat.id, False)   # на всякий случай снимаем мут
         return
 
     # Сообщение от собеседника в замученном чате — удаляем
@@ -350,7 +379,8 @@ async def on_unmute_button(cq: CallbackQuery) -> None:
     if not conn_id:   # запасной вариант: ищем подключение по нажавшему
         conn_id = next((c for c, uid in owners.items() if uid == cq.from_user.id), None)
 
-    if not conn_id or cq.from_user.id != await get_owner_id(conn_id):
+    is_admin = cq.from_user.id in ADMIN_IDS
+    if not conn_id or (not is_admin and cq.from_user.id != await get_owner_id(conn_id)):
         await cq.answer("Размутить может только владелец чата", show_alert=True)
         return
 
@@ -366,6 +396,11 @@ async def on_start(m: Message) -> None:
     await m.answer(START_TEXT)
 
 
+@dp.message(Command("id"), F.chat.type == "private")
+async def on_id(m: Message) -> None:
+    await m.answer(f"Твой Telegram ID: {m.from_user.id}")
+
+
 @dp.message(Command("new"), F.chat.type == "private")
 async def on_new(m: Message) -> None:
     chat_history.pop(m.chat.id, None)
@@ -374,7 +409,8 @@ async def on_new(m: Message) -> None:
 
 @dp.message(F.chat.type == "private", F.text)
 async def on_private_text(m: Message) -> None:
-    if not AI_CHAT_FOR_ALL and m.from_user.id not in owners.values():
+    if (not AI_CHAT_FOR_ALL and m.from_user.id not in owners.values()
+            and m.from_user.id not in ADMIN_IDS):
         await m.answer("Чат с ИИ доступен только тем, кто подключил бота "
                        "в «Автоматизации чатов».")
         return
