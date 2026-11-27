@@ -59,6 +59,8 @@ UNMUTE_BUTTON = "🔊 Размутить"
 SPAM_MAX = 50        # максимум сообщений за одну команду
 SPAM_DELAY = 0.7     # пауза между сообщениями, сек (меньше — риск флуд-бана)
 HELP_TTL = 20        # через сколько секунд удалить список команд
+BAN_SECONDS = 15     # длительность отсчёта в .ban
+SNOS_SECONDS = 20    # длительность анимации .snos
 
 AI_API_URL = os.getenv("AI_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 AI_API_KEY = os.getenv("AI_API_KEY")
@@ -398,13 +400,11 @@ async def flip_cmd(m: Message) -> None:
 
 async def ban_cmd(m: Message) -> None:
     name = target_name(m)
-    await animate(m, [
-        f"🔨 Выдача бана {name}...",
-        "⏳ Бан через <b>3</b>...",
-        "⏳ Бан через <b>2</b>...",
-        "⏳ Бан через <b>1</b>...",
-        f"⛔ <b>{name} забанен навсегда!</b>",
-    ], delay=1.0)
+    # Обратный отсчёт BAN_SECONDS секунд, кадр каждую секунду
+    frames = [f"🔨 Выдача бана {name}...\n⏳ Бан через <b>{s}</b> сек."
+              for s in range(BAN_SECONDS, 0, -1)]
+    frames.append(f"⛔ <b>{name} забанен навсегда!</b>")
+    await animate(m, frames, delay=1.0)
 
 
 async def snos_cmd(m: Message) -> None:
@@ -414,21 +414,22 @@ async def snos_cmd(m: Message) -> None:
         return "<pre>" + "\n".join(lines) + "</pre>"
 
     bar = lambda p: "▓" * (p // 10) + "░" * (10 - p // 10) + f" {p}%"
-    base = [f"$ snos --target {name}"]
-    steps = [
-        base + ["[*] Подключение к серверу..."],
-        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта..."],
-        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
-                "[*] Снос " + bar(10)],
-        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
-                "[*] Снос " + bar(40)],
-        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
-                "[*] Снос " + bar(70)],
-        base + ["[*] Подключение к серверу... OK", "[*] Поиск аккаунта... найден",
-                "[*] Снос " + bar(100), "[✓] Аккаунт снесён"],
+    head = [
+        f"$ snos --target {name}",
+        "[*] Подключение к серверу... OK",
+        "[*] Поиск аккаунта... найден",
+        "[*] Получение данных... OK",
     ]
+    steps = [head[:1] + ["[*] Подключение к серверу..."]]
+    steps.append(head[:2] + ["[*] Поиск аккаунта..."])
+    steps.append(head[:3] + ["[*] Получение данных..."])
+    for p in range(0, 101, 10):                       # 11 кадров прогресса
+        steps.append(head + ["[*] Снос " + bar(p)])
+    steps.append(head + ["[*] Снос " + bar(100), "[✓] Аккаунт снесён"])
+
     frames = [term(s) for s in steps]
-    await animate(m, frames, delay=1.0)
+    # растягиваем анимацию ровно на SNOS_SECONDS
+    await animate(m, frames, delay=SNOS_SECONDS / (len(frames) - 1))
 
 
 # ---------- Бизнес-обработчики ----------
