@@ -1,8 +1,9 @@
 """
-Бот для Telegram Business (Автоматизация чатов)
+Бот для Telegram Business (Автоматизация чатов) + ИИ-собеседник
 
-Команды (пишешь их сам в личном диалоге):
-  .мут            — замутить собеседника, его новые сообщения удаляются
+Команды в личных диалогах (пишешь их сам):
+  .мут            — замутить собеседника (его сообщения удаляются),
+                    под сообщением появляется кнопка «Размутить»
   .размут         — снять мут
   .спам N текст   — отправить текст N раз (максимум SPAM_MAX)
   .стоп           — остановить спам
@@ -11,13 +12,13 @@
   .ии (ответом на сообщение) — ИИ ответит именно на это сообщение
   .хелп           — список команд (исчезает через HELP_TTL секунд)
 
+В чате с самим ботом:
+  /start — описание возможностей
+  /new   — начать разговор с ИИ заново
+  любое сообщение — ответ ИИ
+
 Требования: Python 3.10+, aiogram 3.20+  (pip install -U aiogram)
-
-Запуск:
-  BOT_TOKEN=123:ABC AI_API_KEY=sk-... python mute_bot.py
-
-ИИ работает с любым OpenAI-совместимым API. Чтобы сменить провайдера,
-задай переменные AI_API_URL и AI_MODEL (например, OpenRouter или Groq).
+Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
 """
 
 import asyncio
@@ -27,9 +28,17 @@ from collections import defaultdict, deque
 
 import aiohttp
 from aiohttp import web
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.types import BusinessConnection, Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BusinessConnection,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 # ---------- Настройки ----------
@@ -43,19 +52,30 @@ HELP_CMDS = {".хелп", ".help", ".команды"}
 
 MUTE_TEXT = "🔇 Пользователь замучен"
 UNMUTE_TEXT = "🔊 Пользователь размучен"
+UNMUTE_BUTTON = "🔊 Размутить"
 
 SPAM_MAX = 50        # максимум сообщений за одну команду
 SPAM_DELAY = 0.7     # пауза между сообщениями, сек (меньше — риск флуд-бана)
 HELP_TTL = 20        # через сколько секунд удалить список команд
 
-AI_API_URL = os.getenv("AI_API_URL", "https://api.openai.com/v1/chat/completions")
+AI_API_URL = os.getenv("AI_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 AI_API_KEY = os.getenv("AI_API_KEY")
-AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
-AI_HISTORY = 20      # сколько последних сообщений диалога даём ИИ как контекст
-AI_SYSTEM = (
+AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
+AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
+
+# True — с ИИ в чате с ботом может говорить кто угодно (тратит твой лимит API).
+# False — только те, кто подключил бота в «Автоматизации чатов».
+AI_CHAT_FOR_ALL = os.getenv("AI_CHAT_FOR_ALL", "1") == "1"
+
+AI_SYSTEM_REPLY = (
     "Ты пишешь ответы в личной переписке Telegram от имени владельца аккаунта. "
     "Пиши коротко и естественно, как живой человек, на языке собеседника. "
     "Не упоминай, что ты ИИ. Выдай только текст ответа, без кавычек и пояснений."
+)
+AI_SYSTEM_CHAT = (
+    "Ты дружелюбный и полезный ассистент в Telegram. Отвечай на языке пользователя, "
+    "по делу и без лишней воды. Не используй Markdown-разметку и таблицы — "
+    "пиши обычным текстом, списки можно делать через дефис."
 )
 
 HELP_TEXT = (
@@ -70,11 +90,32 @@ HELP_TEXT = (
     ".хелп — этот список"
 )
 
+START_TEXT = (
+    "👋 Привет! Я помощник для твоих личных чатов и ИИ-собеседник.\n\n"
+    "🤖 Как подключить\n"
+    "Настройки → Мой профиль → Автоматизация чатов → выбери меня "
+    "и разреши удалять сообщения.\n\n"
+    "⚙️ Команды в личных диалогах (пишешь сам)\n"
+    ".мут — замутить собеседника: его сообщения будут удаляться, "
+    "под сообщением появится кнопка «Размутить»\n"
+    ".размут — снять мут\n"
+    f".спам N текст — отправить текст N раз (макс. {SPAM_MAX})\n"
+    ".стоп — остановить спам\n"
+    ".ии — ИИ напишет ответ за тебя по переписке\n"
+    ".ии указание — например «.ии вежливо откажи»\n"
+    ".ии ответом на сообщение — ответ именно на него\n"
+    ".хелп — список команд\n\n"
+    "💬 Чат с ИИ\n"
+    "Просто напиши мне любое сообщение здесь — я отвечу.\n"
+    "/new — начать разговор заново"
+)
+
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
 spam_tasks: dict[tuple[str, int], asyncio.Task] = {}
 history: dict[tuple[str, int], deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
+chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
 owners: dict[str, int] = {}   # business_connection_id -> id владельца аккаунта
 
 
@@ -103,6 +144,12 @@ async def get_owner_id(conn_id: str) -> int:
     return owners[conn_id]
 
 
+def unmute_kb(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=UNMUTE_BUTTON, callback_data=f"unmute:{chat_id}")
+    ]])
+
+
 async def delete_msg(conn_id: str, msg_id: int) -> None:
     try:
         await bot.delete_business_messages(
@@ -112,7 +159,8 @@ async def delete_msg(conn_id: str, msg_id: int) -> None:
         pass
 
 
-async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str) -> int:
+async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str,
+                   kb: InlineKeyboardMarkup | None = None) -> int:
     """Редактирует сообщение; если нельзя — удаляет и шлёт заново.
     Возвращает id сообщения, в котором теперь стоит текст."""
     try:
@@ -121,21 +169,40 @@ async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str) -> int:
             business_connection_id=conn_id,
             chat_id=chat_id,
             message_id=msg_id,
+            reply_markup=kb,
         )
         return msg_id
     except Exception:
         await delete_msg(conn_id, msg_id)
-        sent = await bot.send_message(chat_id, text, business_connection_id=conn_id)
+        sent = await bot.send_message(
+            chat_id, text, business_connection_id=conn_id, reply_markup=kb
+        )
         return sent.message_id
 
 
-async def replace_text(m: Message, text: str) -> int:
-    return await set_text(m.business_connection_id, m.chat.id, m.message_id, text)
+async def replace_text(m: Message, text: str,
+                       kb: InlineKeyboardMarkup | None = None) -> int:
+    return await set_text(m.business_connection_id, m.chat.id, m.message_id, text, kb)
 
 
 async def delete_later(conn_id: str, msg_id: int, delay: float) -> None:
     await asyncio.sleep(delay)
     await delete_msg(conn_id, msg_id)
+
+
+def split_text(text: str, size: int = 4000) -> list[str]:
+    return [text[i:i + size] for i in range(0, len(text), size)] or ["…"]
+
+
+# ---------- Мут ----------
+def set_muted(conn_id: str, chat_id: int, value: bool) -> None:
+    chats = muted.setdefault(conn_id, [])
+    if value and chat_id not in chats:
+        chats.append(chat_id)
+        save_db()
+    elif not value and chat_id in chats:
+        chats.remove(chat_id)
+        save_db()
 
 
 # ---------- Спам ----------
@@ -170,31 +237,30 @@ async def start_spam(m: Message) -> None:
 
 
 # ---------- ИИ ----------
-async def ask_ai(prompt: str) -> str:
+async def ask_ai(messages: list[dict], system: str) -> str:
     if not AI_API_KEY:
         return "⚠️ Не задан AI_API_KEY"
     payload = {
         "model": AI_MODEL,
-        "messages": [
-            {"role": "system", "content": AI_SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
+        "messages": [{"role": "system", "content": system}, *messages],
     }
     headers = {"Authorization": f"Bearer {AI_API_KEY}"}
+    data = None
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post(
                 AI_API_URL, json=payload, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=60),
+                timeout=aiohttp.ClientTimeout(total=90),
             ) as r:
                 data = await r.json(content_type=None)
-        return data["choices"][0]["message"]["content"].strip()
+        return (data["choices"][0]["message"]["content"] or "").strip() or "…"
     except Exception as e:
-        err = data.get("error") if "data" in locals() and isinstance(data, dict) else e
+        err = data.get("error") if isinstance(data, dict) and data.get("error") else e
         return f"⚠️ Ошибка ИИ: {err}"
 
 
 async def ai_reply(m: Message) -> None:
+    """Команда .ии в личном диалоге — ответ от имени владельца."""
     conn_id, chat_id = m.business_connection_id, m.chat.id
     parts = (m.text or "").split(maxsplit=1)
     instruction = parts[1] if len(parts) > 1 else ""
@@ -218,11 +284,11 @@ async def ai_reply(m: Message) -> None:
                else "Напиши мой следующий ответ собеседнику.")
 
     msg_id = await replace_text(m, "✍️ ...")
-    answer = await ask_ai(prompt)
-    await set_text(conn_id, chat_id, msg_id, answer)
+    answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_REPLY)
+    await set_text(conn_id, chat_id, msg_id, answer[:4000])
 
 
-# ---------- Обработчики ----------
+# ---------- Бизнес-обработчики ----------
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection) -> None:
     owners[conn.id] = conn.user.id
@@ -241,14 +307,10 @@ async def handle(m: Message, is_new: bool) -> None:
     if is_owner:
         cmd = text.lower()
         if cmd in MUTE_CMDS:
-            if m.chat.id not in chats:
-                chats.append(m.chat.id)
-                save_db()
-            await replace_text(m, MUTE_TEXT)
+            set_muted(conn_id, m.chat.id, True)
+            await replace_text(m, MUTE_TEXT, unmute_kb(m.chat.id))
         elif cmd in UNMUTE_CMDS:
-            if m.chat.id in chats:
-                chats.remove(m.chat.id)
-                save_db()
+            set_muted(conn_id, m.chat.id, False)
             await replace_text(m, UNMUTE_TEXT)
         elif cmd.startswith(".спам") or cmd.startswith(".spam"):
             await start_spam(m)
@@ -270,13 +332,63 @@ async def handle(m: Message, is_new: bool) -> None:
 
 
 @dp.business_message()
-async def on_message(m: Message) -> None:
+async def on_business_message(m: Message) -> None:
     await handle(m, is_new=True)
 
 
 @dp.edited_business_message()
-async def on_edited(m: Message) -> None:
+async def on_business_edited(m: Message) -> None:
     await handle(m, is_new=False)
+
+
+# ---------- Кнопка «Размутить» ----------
+@dp.callback_query(F.data.startswith("unmute:"))
+async def on_unmute_button(cq: CallbackQuery) -> None:
+    chat_id = int(cq.data.split(":", 1)[1])
+    msg = cq.message
+    conn_id = getattr(msg, "business_connection_id", None) if msg else None
+    if not conn_id:   # запасной вариант: ищем подключение по нажавшему
+        conn_id = next((c for c, uid in owners.items() if uid == cq.from_user.id), None)
+
+    if not conn_id or cq.from_user.id != await get_owner_id(conn_id):
+        await cq.answer("Размутить может только владелец чата", show_alert=True)
+        return
+
+    set_muted(conn_id, chat_id, False)
+    if msg:
+        await set_text(conn_id, chat_id, msg.message_id, UNMUTE_TEXT)
+    await cq.answer("Пользователь размучен")
+
+
+# ---------- Чат с самим ботом ----------
+@dp.message(CommandStart(), F.chat.type == "private")
+async def on_start(m: Message) -> None:
+    await m.answer(START_TEXT)
+
+
+@dp.message(Command("new"), F.chat.type == "private")
+async def on_new(m: Message) -> None:
+    chat_history.pop(m.chat.id, None)
+    await m.answer("🧹 Начали заново. О чём поговорим?")
+
+
+@dp.message(F.chat.type == "private", F.text)
+async def on_private_text(m: Message) -> None:
+    if not AI_CHAT_FOR_ALL and m.from_user.id not in owners.values():
+        await m.answer("Чат с ИИ доступен только тем, кто подключил бота "
+                       "в «Автоматизации чатов».")
+        return
+
+    hist = chat_history[m.chat.id]
+    hist.append({"role": "user", "content": m.text})
+    await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
+    answer = await ask_ai(list(hist), AI_SYSTEM_CHAT)
+    if not answer.startswith("⚠️"):
+        hist.append({"role": "assistant", "content": answer})
+    else:
+        hist.pop()   # не засоряем историю неудачным запросом
+    for part in split_text(answer):
+        await m.answer(part)
 
 
 # ---------- Запуск ----------
