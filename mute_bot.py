@@ -210,7 +210,25 @@ def unmute_kb(chat_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
+# Сообщения, которые бот сам удалил или изменил, — о них не уведомляем
+bot_touched: OrderedDict = OrderedDict()
+
+
+def mark_touched(conn_id: str, msg_id: int) -> None:
+    bot_touched[(conn_id, msg_id)] = True
+    while len(bot_touched) > 5000:
+        bot_touched.popitem(last=False)
+
+
+def is_bot_message(m: Message) -> bool:
+    """Сообщение отправлено самим ботом (от имени владельца или от себя)."""
+    if m.sender_business_bot:
+        return True
+    return bool(m.from_user) and (m.from_user.is_bot or m.from_user.id == bot.id)
+
+
 async def delete_msg(conn_id: str, msg_id: int) -> None:
+    mark_touched(conn_id, msg_id)
     try:
         await bot.delete_business_messages(
             business_connection_id=conn_id, message_ids=[msg_id]
@@ -225,6 +243,7 @@ async def set_text(conn_id: str, chat_id: int, msg_id: int, text: str,
     """Редактирует сообщение; если нельзя — удаляет и шлёт заново.
     Возвращает id сообщения, в котором теперь стоит текст."""
     parse_mode = "HTML" if html else None
+    mark_touched(conn_id, msg_id)
     try:
         await bot.edit_message_text(
             text=text,
@@ -519,6 +538,9 @@ async def notify_edit(m: Message) -> None:
     new_text = m.text or m.caption or ""
     if not SAVE_DELETED or not saved or saved["text"] == new_text:
         return
+    if (m.business_connection_id, m.message_id) in bot_touched:
+        saved["text"] = new_text   # изменил бот — молча обновляем
+        return
     old_text = saved["text"]
     saved["text"] = new_text
     try:
@@ -591,6 +613,13 @@ async def handle(m: Message, is_new: bool) -> None:
     chats = muted.setdefault(conn_id, [])
     is_owner = bool(m.from_user) and m.from_user.id == await get_owner_id(conn_id)
     text = (m.text or m.caption or "").strip()
+
+    # Сообщения, которые отправил сам бот (спам, ответы ИИ, анимации):
+    # не сохраняем, не уведомляем и не выполняем как команды
+    if is_bot_message(m):
+        if is_new and text and not text.startswith("."):
+            history[(conn_id, m.chat.id)].append(("me", text))
+        return
 
     # Запоминаем переписку для ИИ (команды и удаляемые сообщения не пишем)
     if is_new and text and not text.startswith(".") and (is_owner or m.chat.id not in chats):
@@ -686,7 +715,7 @@ async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
     owner_id = await get_owner_id(conn_id)
     for msg_id in event.message_ids:
         saved = msg_cache.pop((conn_id, event.chat.id, msg_id), None)
-        if not saved:
+        if not saved or (conn_id, msg_id) in bot_touched:   # удалил сам бот
             continue
         head = f"🗑 {saved['name']} удалил(а) сообщение"
         try:
