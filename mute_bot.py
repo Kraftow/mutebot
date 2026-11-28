@@ -49,7 +49,7 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import FSInputFile, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import FSInputFile, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 # ---------- Настройки ----------
 TOKEN = os.getenv("BOT_TOKEN")
@@ -854,6 +854,7 @@ async def on_unmute_button(cq: CallbackQuery) -> None:
 START_TIME = time.time()
 RESTR_FILE = "restrictions.json"     # ограничения: id пользователя / "global" -> [функции]
 INFO_FILE = "users_info.json"        # имена и username пользователей
+ADMINS_FILE = "admins.json"          # выданные админы: id -> [доступные разделы]
 ADMIN_BTN = "🛠 Админ-панель"
 RESTRICTED_TEXT = "⛔ Эта функция отключена администратором"
 BLOCKED_TEXT = "⛔ Доступ к боту ограничен администратором"
@@ -894,10 +895,67 @@ def _write_json(path: str, data) -> None:
 
 restrictions: dict[str, list[str]] = _read_json(RESTR_FILE, {})
 users_info: dict[str, dict] = _read_json(INFO_FILE, {})
+sub_admins: dict[str, list[str]] = _read_json(ADMINS_FILE, {})   # админы, выданные через панель
 info_failed: set[int] = set()            # для кого get_chat не сработал
 dead_conns: set[str] = set()             # отключённые бизнес-подключения
 admin_wait: dict[int, tuple] = {}        # админ -> чего ждём от него (текст/ID)
 admin_pending: dict[int, tuple[str, str]] = {}   # админ -> (аудитория, текст рассылки)
+
+
+# ---------- Админы и их права ----------
+# Главные админы — из ADMIN_IDS (Render): у них есть всё, и только они выдают доступ другим.
+# Остальные получают только те разделы, которые отметит главный админ.
+PERMS = {
+    "users": "👥 Пользователи и поиск",
+    "restrict": "🚫 Ограничения людей",
+    "global": "🌐 Глобальные ограничения",
+    "mutes": "🔇 Муты",
+    "spam": "🛑 Остановка спама",
+    "msg": "✉️ Писать пользователям",
+    "bc": "📢 Рассылка",
+    "clear": "🗑 Очистка чатов",
+    "ai": "🧹 Сброс ИИ-диалогов",
+    "stats": "📊 Статистика",
+    "export": "📤 Экспорт данных",
+}
+
+
+def is_main(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+
+def is_panel_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS or str(uid) in sub_admins
+
+
+def has_perm(uid: int, perm: str) -> bool:
+    return uid in ADMIN_IDS or perm in sub_admins.get(str(uid), [])
+
+
+async def _is_panel_admin(m: Message) -> bool:
+    return bool(m.from_user) and is_panel_admin(m.from_user.id)
+
+
+async def grant_admin(uid: int) -> str | None:
+    """Делает человека админом без прав (права выбирает главный админ). Возвращает предупреждение."""
+    if uid in ADMIN_IDS or str(uid) in sub_admins:
+        return None
+    sub_admins[str(uid)] = []
+    _write_json(ADMINS_FILE, sub_admins)
+    try:
+        await bot.send_message(
+            uid, "🛡 Тебе выдан доступ к админ-панели. Главный админ настроит твои права.\n"
+                 "Открыть: кнопка внизу или /admin", reply_markup=admin_reply_kb())
+        return None
+    except Exception:
+        return "Выдано, но уведомить не удалось (человек не запускал бота)"
+
+
+def search_users(q: str) -> list[int]:
+    needle = q.lstrip("@").lower()
+    return [int(k) for k, v in users_info.items()
+            if needle and (needle == (v.get("username") or "").lower()
+                           or needle in (v.get("name") or "").lower())]
 
 
 # ---------- Ограничения ----------
@@ -999,6 +1057,8 @@ def user_filter(uid: int, f: str) -> bool:
 def badge(uid: int) -> str:
     if uid in ADMIN_IDS:
         return "👑"
+    if str(uid) in sub_admins:
+        return "🛡"
     cur = restrictions.get(str(uid), [])
     if "all" in cur:
         return "🚫"
@@ -1144,24 +1204,33 @@ def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("❌ Отмена", "adm:cancel")]])
 
 
-def menu_view() -> tuple[str, InlineKeyboardMarkup]:
-    users = [u for u in all_user_ids() if u not in ADMIN_IDS]
-    restricted = sum(1 for k, v in restrictions.items() if k != "global" and v)
-    tech = "🔧 <b>Включён тех. режим</b> — бот выключен для всех\n" \
-        if "all" in restrictions.get("global", []) else ""
-    text = (f"🛠 <b>Админ-панель</b>\n\n"
-            f"👥 Пользователей: <b>{len(users)}</b>\n"
-            f"🚫 С ограничениями: <b>{restricted}</b>\n"
-            f"💥 Активный спам: <b>{len(spam_tasks)}</b>\n{tech}\nВыбери раздел:")
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [btn("👥 Пользователи", "adm:ul:a:0"), btn("🔎 Найти", "adm:find")],
-        [btn("🚫 Ограниченные", "adm:ul:r:0"), btn("🌐 Глобальные", "adm:u:g")],
-        [btn("📊 Статистика", "adm:st"), btn("🔇 Муты", "adm:mutes")],
-        [btn("📢 Рассылка", "adm:bc"), btn("🛑 Стоп весь спам", "adm:spam_stop")],
-        [btn("🧹 Сброс ИИ-диалогов", "adm:aireset"), btn("📤 Экспорт данных", "adm:export")],
-        [btn("✖️ Закрыть", "adm:close")],
-    ])
-    return text, kb
+def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    text = "🛠 <b>Админ-панель</b>\n\n"
+    if has_perm(uid, "stats"):
+        users = [u for u in all_user_ids() if u not in ADMIN_IDS]
+        restricted = sum(1 for k, v in restrictions.items() if k != "global" and v)
+        text += (f"👥 Пользователей: <b>{len(users)}</b>\n"
+                 f"🚫 С ограничениями: <b>{restricted}</b>\n"
+                 f"💥 Активный спам: <b>{len(spam_tasks)}</b>\n")
+    if "all" in restrictions.get("global", []):
+        text += "🔧 <b>Включён тех. режим</b> — бот выключен для всех\n"
+    items = [
+        ("users", "👥 Пользователи", "adm:ul:a:0"), ("users", "🔎 Найти", "adm:find"),
+        ("users", "🚫 Ограниченные", "adm:ul:r:0"), ("global", "🌐 Глобальные", "adm:u:g"),
+        ("stats", "📊 Статистика", "adm:st"), ("mutes", "🔇 Муты", "adm:mutes"),
+        ("bc", "📢 Рассылка", "adm:bc"), ("spam", "🛑 Стоп весь спам", "adm:spam_stop"),
+        ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
+    ]
+    if is_main(uid):
+        items.append((None, "🛡 Админы", "adm:ads"))
+    vis = [btn(t, d) for perm, t, d in items if perm is None or has_perm(uid, perm)]
+    if not vis:
+        text += "\nПока нет доступных разделов — попроси главного админа выдать права."
+    else:
+        text += "\nВыбери раздел:"
+    rows = [vis[i:i + 2] for i in range(0, len(vis), 2)]
+    rows.append([btn("✖️ Закрыть", "adm:close")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def list_view(f: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -1176,7 +1245,7 @@ async def list_view(f: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
 
     text = (f"👥 <b>Пользователи</b> — {FILTER_NAMES[f]}: <b>{len(ids)}</b>\n"
             f"Страница {page + 1}/{pages}\n\n"
-            "🔌 подключил · 💬 пишет боту · ⚠️ есть ограничения · 🚫 заблокирован · 👑 админ")
+            "🔌 подключил · 💬 пишет боту · ⚠️ есть ограничения · 🚫 заблокирован · 👑 главный админ · 🛡 админ")
     rows = [[btn(("• " if code == f else "") + label, f"adm:ul:{code}:0")
              for code, label in (("a", "Все"), ("c", "🔌"), ("h", "💬"), ("r", "🚫"))]]
     for u in chunk:
@@ -1192,8 +1261,9 @@ async def list_view(f: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def user_card(token: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Карточка пользователя (token = ID) или глобальных ограничений (token = 'g')."""
+async def user_card(token: str, viewer: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Карточка пользователя (token = ID) или глобальных ограничений (token = 'g').
+    Кнопки зависят от прав того, кто смотрит."""
     rows: list[list[InlineKeyboardButton]] = []
     if token == "g":
         cur = set(restrictions.get("global", []))
@@ -1203,6 +1273,7 @@ async def user_card(token: str) -> tuple[str, InlineKeyboardMarkup]:
         all_on, all_off = "🔧 Включить бота для всех", "🔧 Тех. режим: выключить бота для всех"
         back = btn("⬅️ В меню", "adm:menu")
         is_admin_target = False
+        can_toggle = has_perm(viewer, "global")
     else:
         uid = int(token)
         await ensure_info([uid])
@@ -1213,7 +1284,9 @@ async def user_card(token: str) -> tuple[str, InlineKeyboardMarkup]:
         spam = sum(1 for k in spam_tasks if k[0] in conns)
         roles = []
         if uid in ADMIN_IDS:
-            roles.append("👑 админ")
+            roles.append("👑 главный админ")
+        elif str(uid) in sub_admins:
+            roles.append("🛡 админ")
         if uid in known_users["owners"] or uid in known_users["conn"]:
             roles.append("🔌 подключил бота")
         if uid in known_users["chat"]:
@@ -1230,23 +1303,71 @@ async def user_card(token: str) -> tuple[str, InlineKeyboardMarkup]:
                 "✅ — разрешено, 🚫 — запрещено")
         all_on, all_off = "✅ Разблокировать", "⛔ Заблокировать полностью"
         back = btn("⬅️ К списку", "adm:ul:a:0")
-        is_admin_target = uid in ADMIN_IDS
+        is_admin_target = is_panel_admin(uid)
+        can_toggle = has_perm(viewer, "restrict")
 
     if is_admin_target:
         text += "\n\nℹ️ Админов ограничить нельзя"
-        rows.append([btn("✉️ Написать", f"adm:msg:{token}")])
+        row = []
+        if has_perm(viewer, "msg"):
+            row.append(btn("✉️ Написать", f"adm:msg:{token}"))
+        if is_main(viewer) and int(token) not in ADMIN_IDS:
+            row.append(btn("🛡 Права админа", f"adm:ap:{token}"))
+        if row:
+            rows.append(row)
     else:
-        toggles = [btn(f"{'🚫' if f in cur else '✅'} {label}", f"adm:t:{token}:{f}")
-                   for f, label in FEATURES.items()]
-        rows += [toggles[i:i + 2] for i in range(0, len(toggles), 2)]
-        rows.append([btn(all_on if "all" in cur else all_off, f"adm:t:{token}:all")])
+        if can_toggle:
+            toggles = [btn(f"{'🚫' if f in cur else '✅'} {label}", f"adm:t:{token}:{f}")
+                       for f, label in FEATURES.items()]
+            rows += [toggles[i:i + 2] for i in range(0, len(toggles), 2)]
+            rows.append([btn(all_on if "all" in cur else all_off, f"adm:t:{token}:all")])
         if token != "g":
-            rows.append([btn("✉️ Написать", f"adm:msg:{token}"),
-                         btn("🔇 Снять муты", f"adm:um:{token}")])
-            rows.append([btn("🛑 Стоп спам", f"adm:us:{token}"),
-                         btn("🧹 Сброс ИИ", f"adm:uh:{token}")])
-        rows.append([btn("♻️ Снять все ограничения", f"adm:ur:{token}")])
+            acts = []
+            for perm, label, act in (("msg", "✉️ Написать", "msg"), ("mutes", "🔇 Снять муты", "um"),
+                                     ("spam", "🛑 Стоп спам", "us"), ("ai", "🧹 Сброс ИИ", "uh"),
+                                     ("clear", "🗑 Очистить чат с ботом", "cl")):
+                if has_perm(viewer, perm):
+                    acts.append(btn(label, f"adm:{act}:{token}"))
+            rows += [acts[i:i + 2] for i in range(0, len(acts), 2)]
+            if is_main(viewer):
+                rows.append([btn("🛡 Сделать админом", f"adm:adn:{token}")])
+        if can_toggle:
+            rows.append([btn("♻️ Снять все ограничения", f"adm:ur:{token}")])
     rows.append([back])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- Управление админами ----------
+async def admins_view() -> tuple[str, InlineKeyboardMarkup]:
+    await ensure_info([int(k) for k in sub_admins])
+    text = ("🛡 <b>Администраторы</b>\n\n"
+            f"👑 Главные (ADMIN_IDS): {len(ADMIN_IDS)}\n"
+            f"🛡 Выданные: {len(sub_admins)}\n\n"
+            "Выданным админам ты сам выбираешь, какие разделы им доступны.")
+    rows = [[btn(f"🛡 {user_name(int(k))[:20]} · {k} ({len(v)}/{len(PERMS)})", f"adm:ap:{k}")]
+            for k, v in sub_admins.items()]
+    rows.append([btn("➕ Выдать админку", "adm:ada")])
+    rows.append([btn("⬅️ В меню", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def perms_view(token: str) -> tuple[str, InlineKeyboardMarkup]:
+    cur = sub_admins.get(token)
+    back = [btn("⬅️ К админам", "adm:ads")]
+    if cur is None:
+        return "⚠️ Этот пользователь не является админом", InlineKeyboardMarkup(inline_keyboard=[back])
+    uid = int(token)
+    await ensure_info([uid])
+    info = users_info.get(token, {})
+    uname = f"@{html_escape(info['username'])}" if info.get("username") else "нет username"
+    text = (f"🛡 <b>Права админа</b>\n👤 {html_escape(user_name(uid))}\n🔗 {uname}\n"
+            f"🆔 <code>{uid}</code>\n\n✅ — доступно, ❌ — нет\nИзменения действуют сразу.")
+    toggles = [btn(f"{'✅' if p in cur else '❌'} {label}", f"adm:apt:{token}:{p}")
+               for p, label in PERMS.items()]
+    rows = [toggles[i:i + 2] for i in range(0, len(toggles), 2)]
+    rows.append([btn("✅ Выдать всё", f"adm:apall:{token}"), btn("❌ Снять всё", f"adm:apnone:{token}")])
+    rows.append([btn("🗑 Снять админку", f"adm:adr:{token}")])
+    rows.append(back)
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1267,7 +1388,7 @@ def stats_view() -> tuple[str, InlineKeyboardMarkup]:
             f"🗂 Сообщений в кэше: <b>{len(msg_cache)}</b>\n\n"
             f"⏱ Аптайм: {fmt_uptime(time.time() - START_TIME)}\n"
             f"🌐 Режим: {'webhook' if WEBHOOK_BASE else 'polling'}\n"
-            f"👑 Админов: {len(ADMIN_IDS)}")
+            f"👑 Главных админов: {len(ADMIN_IDS)} · 🛡 доп.: {len(sub_admins)}")
     return text, InlineKeyboardMarkup(inline_keyboard=[
         [btn("🔄 Обновить", "adm:st")], [btn("⬅️ В меню", "adm:menu")]])
 
@@ -1298,6 +1419,35 @@ async def edit_panel(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup | No
         )
     except TelegramBadRequest:     # «message is not modified» и т.п.
         pass
+
+
+# ---------- Очистка чата с ботом ----------
+async def clear_bot_chat(admin_id: int, uid: int) -> None:
+    """Удаляет сообщения в личном чате пользователя с ботом (и его, и бота).
+    Бот не видит историю, поэтому узнаёт последний id и удаляет пачками вниз до 1.
+    Несуществующие id Telegram пропускает. Старше 48 часов часть сообщений может остаться."""
+    try:
+        probe = await bot.send_message(uid, "🧹 Очищаю чат...")
+    except Exception as e:
+        await bot.send_message(admin_id, f"⚠️ Не удалось очистить чат {uid}: {e}\n"
+                                         "(пользователь не запускал бота или заблокировал его)")
+        return
+    for start in range(probe.message_id, 0, -100):
+        ids = list(range(start, max(start - 100, 0), -1))
+        try:
+            await bot.delete_messages(uid, ids)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await bot.delete_messages(uid, ids)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    chat_history.pop(uid, None)
+    await bot.send_message(admin_id, f"✅ Чат с ботом у пользователя {uid} очищен.\n"
+                                     "Сообщения старше 48 часов Telegram мог не позволить удалить.")
 
 
 # ---------- Рассылка ----------
@@ -1335,21 +1485,21 @@ async def run_broadcast(admin_id: int, ids: list[int], text: str) -> None:
 
 
 # ---------- Обработчики админ-панели ----------
-@dp.message(CommandStart(), F.chat.type == "private", F.from_user.id.in_(ADMIN_IDS))
+@dp.message(CommandStart(), F.chat.type == "private", _is_panel_admin)
 async def on_start_admin(m: Message) -> None:
     admin_wait.pop(m.from_user.id, None)
     await m.answer(START_TEXT + "\n\n🛠 Ты администратор: кнопка «Админ-панель» внизу или /admin",
                    reply_markup=admin_reply_kb())
 
 
-@dp.message(Command("admin"), F.chat.type == "private", F.from_user.id.in_(ADMIN_IDS))
-@dp.message(F.chat.type == "private", F.text == ADMIN_BTN, F.from_user.id.in_(ADMIN_IDS))
+@dp.message(Command("admin"), F.chat.type == "private", _is_panel_admin)
+@dp.message(F.chat.type == "private", F.text == ADMIN_BTN, _is_panel_admin)
 async def on_admin(m: Message) -> None:
     admin_wait.pop(m.from_user.id, None)
     admin_pending.pop(m.from_user.id, None)
     if m.text.startswith("/"):       # заодно возвращаем кнопку под полем ввода
         await m.answer("Кнопка «🛠 Админ-панель» добавлена внизу", reply_markup=admin_reply_kb())
-    text, kb = menu_view()
+    text, kb = menu_view(m.from_user.id)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -1363,16 +1513,20 @@ async def _admin_waiting(m: Message) -> bool:
             and not (m.text or "").startswith("/"))
 
 
-@dp.message(F.chat.type == "private", F.text, F.from_user.id.in_(ADMIN_IDS), _admin_waiting)
+@dp.message(F.chat.type == "private", F.text, _is_panel_admin, _admin_waiting)
 async def on_admin_input(m: Message) -> None:
     admin_id = m.from_user.id
     mode = admin_wait.pop(admin_id)
     kind = mode[0]
+    need = {"find": "users", "msg": "msg", "bc": "bc"}.get(kind)
+    if (kind == "addadm" and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
+        await m.answer("⛔ Нет доступа к этому разделу")
+        return
 
     if kind == "find":
         q = m.text.strip()
         if q.lstrip("-").isdigit():
-            text, kb = await user_card(str(int(q)))
+            text, kb = await user_card(str(int(q)), admin_id)
             await m.answer(text, reply_markup=kb, parse_mode="HTML")
             return
         needle = q.lstrip("@").lower()
@@ -1385,12 +1539,38 @@ async def on_admin_input(m: Message) -> None:
                                [btn("🔎 Искать снова", "adm:find")],
                                [btn("⬅️ В меню", "adm:menu")]]))
         elif len(found) == 1:
-            text, kb = await user_card(str(found[0]))
+            text, kb = await user_card(str(found[0]), admin_id)
             await m.answer(text, reply_markup=kb, parse_mode="HTML")
         else:
             rows = [[btn(f"{badge(u)} {user_name(u)[:22]} · {u}", f"adm:u:{u}")] for u in found[:15]]
             rows.append([btn("⬅️ В меню", "adm:menu")])
             await m.answer(f"🔎 Найдено: {len(found)}",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    elif kind == "addadm":
+        q = m.text.strip()
+        if q.lstrip("-").isdigit():
+            found = [int(q)]
+        else:
+            found = search_users(q)
+        found = [u for u in found if u > 0]
+        if not found:
+            await m.answer("🤷 Не нашёл. Введи числовой ID или @username тех, кого бот уже видел.",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                               [btn("🔁 Ещё раз", "adm:ada")], [btn("⬅️ К админам", "adm:ads")]]))
+        elif len(found) == 1:
+            uid = found[0]
+            if uid in ADMIN_IDS:
+                await m.answer("👑 Этот человек уже главный админ.")
+                return
+            warn = await grant_admin(uid)
+            text, kb = await perms_view(str(uid))
+            await m.answer((f"⚠️ {warn}\n\n" if warn else "✅ Админ добавлен. Отметь его права:\n\n") + text,
+                           reply_markup=kb, parse_mode="HTML")
+        else:
+            rows = [[btn(f"{badge(u)} {user_name(u)[:22]} · {u}", f"adm:adn:{u}")] for u in found[:15]]
+            rows.append([btn("⬅️ К админам", "adm:ads")])
+            await m.answer(f"🔎 Найдено: {len(found)}. Кого сделать админом?",
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
     elif kind == "msg":
@@ -1416,7 +1596,7 @@ async def on_admin_input(m: Message) -> None:
 @dp.callback_query(F.data.startswith("adm:"))
 async def on_admin_cb(cq: CallbackQuery) -> None:
     admin_id = cq.from_user.id
-    if admin_id not in ADMIN_IDS:
+    if not is_panel_admin(admin_id):
         await cq.answer("Нет доступа", show_alert=True)
         return
     if cq.message is None:
@@ -1431,15 +1611,40 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     async def show(view) -> None:
         await edit_panel(cq, *view)
 
+    # Проверка прав на раздел (права проверяются при каждом нажатии)
+    if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo"):
+        need = "main"
+    elif act in ("ul", "find") or (act == "u" and arg != "g"):
+        need = "users"
+    elif act in ("t", "ur", "u"):
+        need = "global" if arg == "g" else "restrict"
+        if act == "u":
+            need = "global"
+    elif act in ("um", "mutes", "mutes_clear"):
+        need = "mutes"
+    elif act in ("us", "spam_stop"):
+        need = "spam"
+    elif act in ("uh", "aireset"):
+        need = "ai"
+    else:
+        need = {"msg": "msg", "st": "stats", "bc": "bc", "bca": "bc", "bcgo": "bc",
+                "cl": "clear", "clgo": "clear", "export": "export"}.get(act)
+    if need == "main" and not is_main(admin_id):
+        await cq.answer("Только для главных админов", show_alert=True)
+        return
+    if need and need != "main" and not has_perm(admin_id, need):
+        await cq.answer("Нет доступа к этому разделу", show_alert=True)
+        return
+
     if act == "menu":
         admin_wait.pop(admin_id, None)
         admin_pending.pop(admin_id, None)
-        await show(menu_view())
+        await show(menu_view(admin_id))
 
     elif act == "cancel":
         admin_wait.pop(admin_id, None)
         admin_pending.pop(admin_id, None)
-        await show(menu_view())
+        await show(menu_view(admin_id))
 
     elif act == "close":
         try:
@@ -1451,21 +1656,21 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         await show(await list_view(arg, int(parts[3])))
 
     elif act == "u":
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
 
     elif act == "t":       # переключить ограничение: adm:t:<id|g>:<функция>
         feat = parts[3]
         if feat != "all" and feat not in FEATURES:
             await cq.answer()
             return
-        if arg != "g" and int(arg) in ADMIN_IDS:
+        if arg != "g" and is_panel_admin(int(arg)):
             await cq.answer("Админов ограничить нельзя", show_alert=True)
             return
         on = toggle_restriction("global" if arg == "g" else arg, feat)
         if on:
             await apply_effects(None if arg == "g" else int(arg), feat)
         notice = "🚫 Запрещено" if on else "✅ Разрешено"
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
 
     elif act == "um":      # снять все муты пользователя
         n = 0
@@ -1474,7 +1679,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             muted[c] = []
         save_db()
         notice = f"Снято мутов: {n}"
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
 
     elif act == "us":      # остановить спам пользователя
         conns = set(await conns_of(int(arg)))
@@ -1484,7 +1689,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             if task:
                 task.cancel()
         notice = f"Остановлено спам-задач: {len(keys)}"
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
 
     elif act == "uh":      # сбросить ИИ-диалоги пользователя
         uid = int(arg)
@@ -1493,13 +1698,31 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         for k in [k for k in history if k[0] in conns]:
             history.pop(k, None)
         notice = "ИИ-диалоги сброшены"
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
+
+    elif act == "cl":      # подтверждение очистки чата
+        if is_panel_admin(int(arg)):
+            await cq.answer("Чат админа очистить нельзя", show_alert=True)
+            return
+        await edit_panel(
+            cq, f"🗑 Удалить все сообщения в чате с ботом у <code>{arg}</code>?\n"
+                "Пользователь потеряет всю переписку с ботом.",
+            InlineKeyboardMarkup(inline_keyboard=[
+                [btn("✅ Очистить", f"adm:clgo:{arg}"), btn("❌ Отмена", f"adm:u:{arg}")]]))
+
+    elif act == "clgo":
+        if is_panel_admin(int(arg)):
+            await cq.answer("Чат админа очистить нельзя", show_alert=True)
+            return
+        asyncio.create_task(clear_bot_chat(admin_id, int(arg)))
+        notice = "Очистка запущена, пришлю отчёт"
+        await show(await user_card(arg, admin_id))
 
     elif act == "ur":      # снять все ограничения
         restrictions.pop("global" if arg == "g" else arg, None)
         _write_json(RESTR_FILE, restrictions)
         notice = "Все ограничения сняты"
-        await show(await user_card(arg))
+        await show(await user_card(arg, admin_id))
 
     elif act == "msg":
         admin_wait[admin_id] = ("msg", int(arg))
@@ -1531,7 +1754,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             if task:
                 task.cancel()
         notice = f"Остановлено спам-задач: {n}"
-        await show(menu_view())
+        await show(menu_view(admin_id))
 
     elif act == "aireset":
         n = len(chat_history)
@@ -1567,9 +1790,64 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                                  "Пришлю отчёт, когда закончу.",
                              InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ В меню", "adm:menu")]]))
 
+    elif act == "ads":
+        await show(await admins_view())
+
+    elif act == "ada":
+        admin_wait[admin_id] = ("addadm",)
+        await edit_panel(cq, "🛡 Отправь ID или @username человека, которому выдать доступ.\n"
+                             "Права ты выберешь следующим шагом.", cancel_kb())
+
+    elif act == "adn":     # выдать админку: adm:adn:<id>
+        uid = int(arg)
+        if uid in ADMIN_IDS or uid <= 0:
+            await cq.answer("Нельзя", show_alert=True)
+            return
+        notice = await grant_admin(uid) or "Админ добавлен — отметь права"
+        await show(await perms_view(arg))
+
+    elif act == "ap":
+        await show(await perms_view(arg))
+
+    elif act in ("apt", "apall", "apnone"):
+        cur = sub_admins.get(arg)
+        if cur is not None:
+            if act == "apt":
+                perm = parts[3]
+                if perm in PERMS:
+                    if perm in cur:
+                        cur.remove(perm)
+                    else:
+                        cur.append(perm)
+            elif act == "apall":
+                cur[:] = list(PERMS)
+            else:
+                cur.clear()
+            _write_json(ADMINS_FILE, sub_admins)
+        await show(await perms_view(arg))
+
+    elif act == "adr":     # подтверждение снятия админки
+        await edit_panel(
+            cq, f"🗑 Снять админку у <code>{arg}</code>? Доступ к панели пропадёт сразу.",
+            InlineKeyboardMarkup(inline_keyboard=[
+                [btn("✅ Снять", f"adm:adrgo:{arg}"), btn("❌ Отмена", f"adm:ap:{arg}")]]))
+
+    elif act == "adrgo":
+        if sub_admins.pop(arg, None) is not None:
+            _write_json(ADMINS_FILE, sub_admins)
+            admin_wait.pop(int(arg), None)
+            admin_pending.pop(int(arg), None)
+            try:
+                await bot.send_message(int(arg), "🛡 Доступ к админ-панели отозван.",
+                                       reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+        notice = "Админка снята"
+        await show(await admins_view())
+
     elif act == "export":
         sent = 0
-        for path in (DB_FILE, USERS_FILE, RESTR_FILE, INFO_FILE):
+        for path in (DB_FILE, USERS_FILE, RESTR_FILE, INFO_FILE, ADMINS_FILE):
             if os.path.exists(path):
                 try:
                     await bot.send_document(admin_id, FSInputFile(path))
