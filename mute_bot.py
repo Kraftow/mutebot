@@ -1127,8 +1127,10 @@ async def afk_ai_worker(conn_id: str, chat_id: int, owner_id: int, last_text: st
 
 
 # ---------- Шутки: счёт за ИИ и грамота ----------
-JOKES_OFF_FILE = "jokes_off.json"        # кто нажал «Больше не шутить»
-jokes_off: set[str] = set(_read_json(JOKES_OFF_FILE, []))
+try:                                       # отключать шутки больше нельзя: сбрасываем старые отказы
+    os.remove("jokes_off.json")
+except OSError:
+    pass
 joke_pending: dict[int, dict] = {}       # админ -> {"uid", "kind": "bill"|"cert", "data"}
 
 BILL_UNITS = ["🍌", "🥟", "☕", "🍕", "🤗"]
@@ -1359,9 +1361,9 @@ def jokes_menu_view() -> tuple[str, InlineKeyboardMarkup]:
             "Выбери человека и отправь ему:\n"
             "🧾 шуточный счёт за ИИ — по его реальному расходу токенов\n"
             "🏆 грамоту-картинку со званием\n\n"
-            "Кнопки — в карточке пользователя. Шутка приходит в чат с ботом, подписана как розыгрыш, "
-            "с кнопкой «🙈 Больше не шутить». Админам не отправляется.\n\n"
-            f"{pic}\n🙈 Отключили шутки: <b>{len(jokes_off)}</b>")
+            "Кнопки — в карточке пользователя. Шутка приходит в чат с ботом и подписана как розыгрыш. "
+            "Админам не отправляется.\n\n"
+            f"{pic}")
     return text, InlineKeyboardMarkup(inline_keyboard=[
         [btn("🔎 Найти человека", "adm:find"), btn("👥 Список", "adm:ul:a:0")],
         [btn("⬅️ В меню", "adm:menu")]])
@@ -1371,8 +1373,6 @@ async def joke_preview(admin_id: int, uid: int, kind: str, data: dict | None = N
     """Готовит шутку и шлёт админу предпросмотр. Возвращает текст ошибки, если не вышло."""
     if uid in ADMIN_IDS or str(uid) in sub_admins:
         return "Админам шутки не отправляем"
-    if str(uid) in jokes_off:
-        return "Человек отключил шутки 🙈"
     await ensure_info([uid])
     name = user_name(uid)
     if kind == "bill":
@@ -1404,23 +1404,19 @@ async def joke_send(admin_id: int, arg: str) -> str | None:
     if not pend or str(pend["uid"]) != arg:
         return "Предпросмотр устарел — создай заново"
     uid, kind, data = pend["uid"], pend["kind"], pend["data"]
-    if str(uid) in jokes_off:
-        joke_pending.pop(admin_id, None)
-        return "Человек отключил шутки 🙈"
     name = user_name(uid)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🙈 Больше не шутить", "jk:off")]])
     try:
         if kind == "bill":
-            await bot.send_message(uid, data["text"], parse_mode="HTML", reply_markup=kb)
+            await bot.send_message(uid, data["text"], parse_mode="HTML")
         else:
             img = await asyncio.to_thread(make_certificate, name, data["title"], data["reason"],
                                           data["num"], data["date"])
             if img:
                 await bot.send_photo(
                     uid, BufferedInputFile(img, "gramota.png"),
-                    caption="🏆 Вам вручена грамота!\n🎭 Это шутка от администратора", reply_markup=kb)
+                    caption="🏆 Вам вручена грамота!\n🎭 Это шутка от администратора")
             else:
-                await bot.send_message(uid, cert_text(name, data), parse_mode="HTML", reply_markup=kb)
+                await bot.send_message(uid, cert_text(name, data), parse_mode="HTML")
     except Exception as e:
         return f"Не удалось отправить: {str(e)[:90]}"
     joke_pending.pop(admin_id, None)
@@ -1433,14 +1429,13 @@ async def joke_send(admin_id: int, arg: str) -> str | None:
 
 @dp.callback_query(F.data == "jk:off")
 async def on_jokes_off(cq: CallbackQuery) -> None:
-    jokes_off.add(str(cq.from_user.id))
-    _write_json(JOKES_OFF_FILE, sorted(jokes_off))
+    """Кнопка из старых шуток: отключить шутки теперь нельзя."""
     try:
         if cq.message:
             await cq.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await cq.answer("Хорошо, больше шутить не буду 🙈")
+    await cq.answer("Эту кнопку убрали: шутки теперь не отключаются 😄")
 
 
 # ---------- Админы и их права ----------
@@ -2468,7 +2463,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     elif act == "export":
         sent = 0
         for path in (DB_FILE, USERS_FILE, RESTR_FILE, INFO_FILE, ADMINS_FILE,
-                     AI_USAGE_FILE, AFK_FILE, JOKES_OFF_FILE):
+                     AI_USAGE_FILE, AFK_FILE):
             if os.path.exists(path):
                 try:
                     await bot.send_document(admin_id, FSInputFile(path))
