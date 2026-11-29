@@ -53,7 +53,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import FSInputFile, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, ReplyKeyboardMarkup,
+                           ReplyKeyboardRemove)
 
 # ---------- Настройки ----------
 TOKEN = os.getenv("BOT_TOKEN")
@@ -1125,6 +1126,323 @@ async def afk_ai_worker(conn_id: str, chat_id: int, owner_id: int, last_text: st
             afk_pending.pop(key, None)
 
 
+# ---------- Шутки: счёт за ИИ и грамота ----------
+JOKES_OFF_FILE = "jokes_off.json"        # кто нажал «Больше не шутить»
+jokes_off: set[str] = set(_read_json(JOKES_OFF_FILE, []))
+joke_pending: dict[int, dict] = {}       # админ -> {"uid", "kind": "bill"|"cert", "data"}
+
+BILL_UNITS = ["🍌", "🥟", "☕", "🍕", "🤗"]
+BILL_FEES = [
+    ("🎩 Надбавка за вежливость", 1), ("🌧 Доплата за плохую погоду", 2),
+    ("🐈 Сбор на корм коту бота", 3), ("🔧 Обслуживание бота (он старался)", 2),
+    ("🕰 Ожидание ответа", 1), ("💡 Электричество для мыслей", 2),
+]
+CERT_TITLES = [
+    "Магистр нажатия кнопок", "Повелитель команды .ии", "Заслуженный мутатор чатов",
+    "Хранитель токенов", "Гроза тишины в чатах", "Почётный друг бота",
+    "Профессор скроллинга", "Главный по вопросам без ответов", "Мастер красивых имён",
+]
+CERT_REASONS = [
+    "за выдающиеся успехи в общении с ботом",
+    "за героическое терпение при ожидании ответа",
+    "за ни разу не нажатую кнопку «Отмена»",
+    "за красивое имя и хорошее настроение",
+    "за вклад в развитие бота и ни капли стыда",
+    "за умение задавать вопросы, на которые нет ответа",
+]
+
+
+def user_usage(uid: int) -> tuple[int, int]:
+    """Токены и запросы к ИИ за сохранённый период (до 30 дней)."""
+    tokens = reqs = 0
+    for rows in ai_usage.values():
+        r = rows.get(str(uid))
+        if r:
+            tokens += r.get("tokens", 0)
+            reqs += r.get("req", 0)
+    return tokens, reqs
+
+
+def make_bill(uid: int) -> dict:
+    tokens, reqs = user_usage(uid)
+    u = random.choice(BILL_UNITS)
+    items = []
+    if tokens:
+        a = max(1, tokens // 1000)
+        items.append((f"🔤 Токены ИИ: {fmt_tokens(tokens)} × 0,001 {u}", a))
+        items.append((f"🧠 Умные мысли: {reqs} шт.", reqs))
+    else:
+        items.append(("💨 Дыхание рядом с ботом", 1))
+    for label, price in random.sample(BILL_FEES, 2):
+        items.append((label, price))
+    items.append(("🎁 Скидка за красивые глаза", -random.randint(1, 2)))
+    total = max(1, sum(x[1] for x in items))
+    name = html_escape(user_name(uid))
+    lines = "\n".join(f"{label} — <b>{price}</b> {u}" for label, price in items)
+    text = (f"🧾 <b>СЧЁТ № {random.randint(1000, 9999)}</b>\n\n"
+            f"Плательщик: <b>{name}</b>\n"
+            f"Период: последние 30 дней\n\n"
+            f"{lines}\n\n"
+            f"<b>ИТОГО К ОПЛАТЕ: {total} {u}</b>\n\n"
+            "Способы оплаты: улыбка, мем или «спасибо».\n"
+            "Срок оплаты: когда-нибудь.\n\n"
+            "🎭 <i>Это шутка от администратора. Платить ничего не нужно.</i>")
+    return {"text": text}
+
+
+def random_cert(uid: int) -> dict:
+    _, reqs = user_usage(uid)
+    reasons = list(CERT_REASONS)
+    if reqs:
+        reasons.append(f"за {reqs} запросов к ИИ и ни капли стыда")
+    return {"title": random.choice(CERT_TITLES), "reason": random.choice(reasons),
+            "num": random.randint(100000, 999999),
+            "date": datetime.now(ADMIN_TZ).strftime("%d.%m.%Y")}
+
+
+def cert_text(name: str, d: dict) -> str:
+    return (f"🏆 <b>ГРАМОТА</b> 🏆\n⭐️⭐️⭐️⭐️⭐️\n\nнаграждается\n<b>{html_escape(name)}</b>\n"
+            f"звание: <b>«{html_escape(d['title'])}»</b>\n{html_escape(d['reason'])}\n\n"
+            f"№ {d['num']} · {d['date']}\n"
+            "🎭 <i>Документ шуточный и юридической силы не имеет</i>")
+
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_FONT_DIRS = [_SCRIPT_DIR, "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu",
+              "/usr/share/fonts/TTF", "/usr/share/fonts/truetype/liberation",
+              "/usr/share/fonts/liberation", "/Library/Fonts", "C:/Windows/Fonts"]
+_FONTS_REG = ["cert_font.ttf", "DejaVuSerif.ttf", "LiberationSerif-Regular.ttf", "times.ttf"]
+_FONTS_BOLD = ["cert_font_bold.ttf", "DejaVuSerif-Bold.ttf", "LiberationSerif-Bold.ttf", "timesbd.ttf"]
+
+
+def find_font(bold: bool = False) -> str | None:
+    env = os.getenv("CERT_FONT_BOLD" if bold else "CERT_FONT")
+    if env and os.path.exists(env):
+        return env
+    for name in (_FONTS_BOLD if bold else _FONTS_REG):
+        for d in _FONT_DIRS:
+            path = os.path.join(d, name)
+            if os.path.exists(path):
+                return path
+    return None
+
+
+def cert_ready() -> bool:
+    try:
+        import PIL  # noqa: F401
+    except Exception:
+        return False
+    return bool(find_font(False) or find_font(True))
+
+
+def _printable(text: str) -> str:
+    """Убирает эмодзи и редкие символы: обычный шрифт их не нарисует."""
+    clean = "".join(ch for ch in text if ord(ch) < 0x2190 and ch not in "\u200d\ufe0f")
+    return " ".join(clean.split())
+
+
+def make_certificate(name: str, title: str, reason: str, num: int, date_str: str) -> bytes | None:
+    """Рисует грамоту (PNG). None — если нет Pillow или шрифта с кириллицей."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return None
+    import io
+    import math
+    reg, bold = find_font(False), find_font(True)
+    reg = reg or bold
+    bold = bold or reg
+    if not reg:
+        return None
+    name = _printable(name) or "Дорогой пользователь"
+    title = _printable(title) or "Почётный пользователь"
+    reason = _printable(reason)
+
+    W, H = 1400, 990
+    img = Image.new("RGB", (W, H), (250, 243, 224))
+    d = ImageDraw.Draw(img)
+    gold, red, ink, brown, grey = (178, 134, 32), (122, 31, 31), (45, 32, 22), (140, 92, 24), (125, 110, 90)
+    d.rectangle((28, 28, W - 28, H - 28), outline=gold, width=14)
+    d.rectangle((62, 62, W - 62, H - 62), outline=red, width=3)
+    for cx, cy in ((62, 62), (W - 62, 62), (62, H - 62), (W - 62, H - 62)):
+        d.polygon([(cx, cy - 24), (cx + 24, cy), (cx, cy + 24), (cx - 24, cy)], fill=gold)
+
+    def font(path: str, size: int):
+        return ImageFont.truetype(path, size)
+
+    def fit(text: str, path: str, max_w: int, size: int, min_size: int):
+        while size > min_size and font(path, size).getlength(text) > max_w:
+            size -= 2
+        return font(path, size)
+
+    def clip(text: str, f, max_w: int) -> str:
+        while f.getlength(text) > max_w and len(text) > 2:
+            text = text[:-2].rstrip() + "…"
+        return text
+
+    def center(text: str, y: int, f, fill) -> None:
+        d.text((W / 2, y), text, font=f, fill=fill, anchor="mm")
+
+    def star(cx: float, cy: float, r: float, fill) -> None:
+        pts = []
+        for i in range(10):
+            ang = -math.pi / 2 + i * math.pi / 5
+            rr = r if i % 2 == 0 else r * 0.45
+            pts.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+        d.polygon(pts, fill=fill)
+
+    center("ГРАМОТА", 130, font(bold, 118), red)
+    for i in range(5):
+        star(W / 2 + (i - 2) * 70, 215, 20, gold)
+    center("награждается", 285, font(reg, 40), ink)
+    f_name = fit(name, bold, 1100, 100, 30)
+    center(clip(name, f_name, 1100), 380, f_name, ink)
+    d.line((400, 440, 1000, 440), fill=gold, width=3)
+    title_s = f"«{title}»"
+    f_title = fit(title_s, bold, 1100, 62, 28)
+    center(clip(title_s, f_title, 1100), 505, f_title, brown)
+
+    lines: list[str] = []
+    for size in (38, 32, 28):
+        f_reason = font(reg, size)
+        lines, cur = [], ""
+        for word in reason.split():
+            trial = f"{cur} {word}".strip()
+            if f_reason.getlength(trial) <= 880:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+        if len(lines) <= 2:
+            break
+    if len(lines) > 2:
+        lines = [lines[0], lines[1].rstrip(".,;") + "…"]
+    for i, line in enumerate(lines):
+        center(line, 590 + i * 50, f_reason, ink)
+
+    # подпись и дата
+    d.line((150, H - 205, 520, H - 205), fill=ink, width=2)
+    d.text((335, H - 175), "Администрация бота", font=font(reg, 28), fill=ink, anchor="mm")
+    d.text((335, H - 140), f"{date_str} · № {num}", font=font(reg, 26), fill=grey, anchor="mm")
+
+    # печать
+    layer = Image.new("RGBA", (230, 230), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    sc = (170, 30, 30, 215)
+    ld.ellipse((4, 4, 226, 226), outline=sc, width=8)
+    ld.ellipse((22, 22, 208, 208), outline=sc, width=3)
+    ld.text((115, 105), "ОДОБРЕНО", font=font(bold, 25), fill=sc, anchor="mm")
+    ld.text((115, 142), "ШУТКА", font=font(bold, 24), fill=sc, anchor="mm")
+    stamp = layer.rotate(-14, resample=Image.BICUBIC, expand=True)
+    img.paste(stamp, (W - 95 - stamp.width, H - 85 - stamp.height), stamp)
+
+    center("Документ шуточный и юридической силы не имеет", H - 95, font(reg, 26), grey)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def joke_kb(uid: int, kind: str) -> InlineKeyboardMarkup:
+    rows = [[btn("✅ Отправить", f"adm:jgo:{uid}"), btn("🎲 Другая", f"adm:jre:{uid}")]]
+    if kind == "cert":
+        rows.append([btn("✍️ Свой текст", f"adm:jcw:{uid}")])
+    rows.append([btn("❌ Отмена", "adm:jx")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def jokes_menu_view() -> tuple[str, InlineKeyboardMarkup]:
+    pic = ("🖼 Картинки грамот: <b>работают</b>" if cert_ready()
+           else "🖼 Картинки грамот: <b>недоступны</b> (нет Pillow или шрифта) — грамота уйдёт текстом")
+    text = ("🎭 <b>Шутки</b>\n\n"
+            "Выбери человека и отправь ему:\n"
+            "🧾 шуточный счёт за ИИ — по его реальному расходу токенов\n"
+            "🏆 грамоту-картинку со званием\n\n"
+            "Кнопки — в карточке пользователя. Шутка приходит в чат с ботом, подписана как розыгрыш, "
+            "с кнопкой «🙈 Больше не шутить». Админам не отправляется.\n\n"
+            f"{pic}\n🙈 Отключили шутки: <b>{len(jokes_off)}</b>")
+    return text, InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🔎 Найти человека", "adm:find"), btn("👥 Список", "adm:ul:a:0")],
+        [btn("⬅️ В меню", "adm:menu")]])
+
+
+async def joke_preview(admin_id: int, uid: int, kind: str, data: dict | None = None) -> str | None:
+    """Готовит шутку и шлёт админу предпросмотр. Возвращает текст ошибки, если не вышло."""
+    if uid in ADMIN_IDS or str(uid) in sub_admins:
+        return "Админам шутки не отправляем"
+    if str(uid) in jokes_off:
+        return "Человек отключил шутки 🙈"
+    await ensure_info([uid])
+    name = user_name(uid)
+    if kind == "bill":
+        data = data or make_bill(uid)
+        joke_pending[admin_id] = {"uid": uid, "kind": kind, "data": data}
+        await bot.send_message(
+            admin_id, f"👀 <b>Предпросмотр счёта</b> для {html_escape(name)}:\n\n{data['text']}",
+            parse_mode="HTML", reply_markup=joke_kb(uid, kind))
+        return None
+    data = data or random_cert(uid)
+    joke_pending[admin_id] = {"uid": uid, "kind": kind, "data": data}
+    img = await asyncio.to_thread(make_certificate, name, data["title"], data["reason"],
+                                  data["num"], data["date"])
+    if img:
+        await bot.send_photo(admin_id, BufferedInputFile(img, "gramota.png"),
+                             caption=f"👀 Предпросмотр грамоты для {name}",
+                             reply_markup=joke_kb(uid, kind))
+    else:
+        await bot.send_message(
+            admin_id, f"👀 <b>Предпросмотр грамоты</b> для {html_escape(name)}\n"
+                      "<i>(картинка недоступна — отправится текстом)</i>\n\n" + cert_text(name, data),
+            parse_mode="HTML", reply_markup=joke_kb(uid, kind))
+    return None
+
+
+async def joke_send(admin_id: int, arg: str) -> str | None:
+    """Отправляет подготовленную шутку человеку. Возвращает текст ошибки, если не вышло."""
+    pend = joke_pending.get(admin_id)
+    if not pend or str(pend["uid"]) != arg:
+        return "Предпросмотр устарел — создай заново"
+    uid, kind, data = pend["uid"], pend["kind"], pend["data"]
+    if str(uid) in jokes_off:
+        joke_pending.pop(admin_id, None)
+        return "Человек отключил шутки 🙈"
+    name = user_name(uid)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🙈 Больше не шутить", "jk:off")]])
+    try:
+        if kind == "bill":
+            await bot.send_message(uid, data["text"], parse_mode="HTML", reply_markup=kb)
+        else:
+            img = await asyncio.to_thread(make_certificate, name, data["title"], data["reason"],
+                                          data["num"], data["date"])
+            if img:
+                await bot.send_photo(
+                    uid, BufferedInputFile(img, "gramota.png"),
+                    caption="🏆 Вам вручена грамота!\n🎭 Это шутка от администратора", reply_markup=kb)
+            else:
+                await bot.send_message(uid, cert_text(name, data), parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        return f"Не удалось отправить: {str(e)[:90]}"
+    joke_pending.pop(admin_id, None)
+    await bot.send_message(
+        admin_id, f"✅ {'Счёт' if kind == 'bill' else 'Грамота'} отправлен(а): {html_escape(name)}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn("👤 К карточке", f"adm:u:{uid}")]]))
+    return None
+
+
+@dp.callback_query(F.data == "jk:off")
+async def on_jokes_off(cq: CallbackQuery) -> None:
+    jokes_off.add(str(cq.from_user.id))
+    _write_json(JOKES_OFF_FILE, sorted(jokes_off))
+    try:
+        if cq.message:
+            await cq.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await cq.answer("Хорошо, больше шутить не буду 🙈")
+
+
 # ---------- Админы и их права ----------
 # Главные админы — из ADMIN_IDS (Render): у них есть всё, и только они выдают доступ другим.
 # Остальные получают только те разделы, которые отметит главный админ.
@@ -1140,6 +1458,7 @@ PERMS = {
     "ai": "🧹 Сброс ИИ-диалогов",
     "stats": "📊 Статистика",
     "export": "📤 Экспорт данных",
+    "joke": "🎭 Шутки (счёт, грамота)",
 }
 
 
@@ -1443,7 +1762,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         ("users", "👥 Пользователи", "adm:ul:a:0"), ("users", "🔎 Найти", "adm:find"),
         ("users", "🚫 Ограниченные", "adm:ul:r:0"), ("global", "🌐 Глобальные", "adm:u:g"),
         ("stats", "📊 Статистика", "adm:st"), ("stats", "🧠 Токены ИИ", "adm:tk:0"),
-        ("mutes", "🔇 Муты", "adm:mutes"),
+        ("mutes", "🔇 Муты", "adm:mutes"), ("joke", "🎭 Шутки", "adm:jk"),
         ("bc", "📢 Рассылка", "adm:bc"), ("spam", "🛑 Стоп весь спам", "adm:spam_stop"),
         ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
     ]
@@ -1551,7 +1870,8 @@ async def user_card(token: str, viewer: int) -> tuple[str, InlineKeyboardMarkup]
             acts = []
             for perm, label, act in (("msg", "✉️ Написать", "msg"), ("mutes", "🔇 Снять муты", "um"),
                                      ("spam", "🛑 Стоп спам", "us"), ("ai", "🧹 Сброс ИИ", "uh"),
-                                     ("clear", "🗑 Очистить чат с ботом", "cl")):
+                                     ("clear", "🗑 Очистить чат с ботом", "cl"),
+                                     ("joke", "🧾 Шуточный счёт", "jb"), ("joke", "🏆 Грамота", "jc")):
                 if has_perm(viewer, perm):
                     acts.append(btn(label, f"adm:{act}:{token}"))
             rows += [acts[i:i + 2] for i in range(0, len(acts), 2)]
@@ -1746,7 +2066,7 @@ async def on_admin_input(m: Message) -> None:
     admin_id = m.from_user.id
     mode = admin_wait.pop(admin_id)
     kind = mode[0]
-    need = {"find": "users", "msg": "msg", "bc": "bc"}.get(kind)
+    need = {"find": "users", "msg": "msg", "bc": "bc", "cert": "joke"}.get(kind)
     if (kind == "addadm" and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
         await m.answer("⛔ Нет доступа к этому разделу")
         return
@@ -1810,6 +2130,17 @@ async def on_admin_input(m: Message) -> None:
         except Exception as e:
             await m.answer(f"⚠️ Не удалось отправить: {e}")
 
+    elif kind == "cert":
+        uid = mode[1]
+        lines = [x.strip() for x in m.text.strip().splitlines() if x.strip()]
+        data = random_cert(uid)
+        data["title"] = lines[0][:60]
+        if len(lines) > 1:
+            data["reason"] = lines[1][:140]
+        err = await joke_preview(admin_id, uid, "cert", data)
+        if err:
+            await m.answer(f"⚠️ {err}")
+
     elif kind == "bc":
         aud = mode[1]
         ids = audience(aud)
@@ -1855,7 +2186,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     elif act in ("uh", "aireset"):
         need = "ai"
     else:
-        need = {"msg": "msg", "st": "stats", "tk": "stats", "bc": "bc", "bca": "bc", "bcgo": "bc",
+        need = {"msg": "msg", "st": "stats", "tk": "stats", "jk": "joke", "jb": "joke", "jc": "joke",
+                "jcr": "joke", "jcw": "joke", "jre": "joke", "jgo": "joke", "jx": "joke", "bc": "bc", "bca": "bc", "bcgo": "bc",
                 "cl": "clear", "clgo": "clear", "export": "export"}.get(act)
     if need == "main" and not is_main(admin_id):
         await cq.answer("Только для главных админов", show_alert=True)
@@ -1951,6 +2283,63 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         _write_json(RESTR_FILE, restrictions)
         notice = "Все ограничения сняты"
         await show(await user_card(arg, admin_id))
+
+    elif act == "jk":
+        await show(jokes_menu_view())
+
+    elif act in ("jb", "jcr"):
+        notice = await joke_preview(admin_id, int(arg), "bill" if act == "jb" else "cert")
+        if notice is None:
+            try:
+                await cq.message.delete()
+            except Exception:
+                pass
+
+    elif act == "jc":
+        uid = int(arg)
+        await ensure_info([uid])
+        await show((f"🏆 <b>Грамота для {html_escape(user_name(uid))}</b>\n\n"
+                    "Случайная — бот сам придумает звание и повод. Или впиши свой текст.",
+                    InlineKeyboardMarkup(inline_keyboard=[
+                        [btn("🎲 Случайная", f"adm:jcr:{uid}"), btn("✍️ Свой текст", f"adm:jcw:{uid}")],
+                        [btn("⬅️ К карточке", f"adm:u:{uid}")]])))
+
+    elif act == "jcw":
+        admin_wait[admin_id] = ("cert", int(arg))
+        await bot.send_message(
+            admin_id,
+            "✍️ Пришли текст грамоты одним сообщением:\n"
+            "1-я строка — звание (например: Магистр нажатия кнопок)\n"
+            "2-я строка — «за что» (необязательно)",
+            reply_markup=cancel_kb())
+
+    elif act == "jre":
+        pend = joke_pending.get(admin_id)
+        if not pend or str(pend["uid"]) != arg:
+            notice = "Предпросмотр устарел — создай заново"
+        else:
+            notice = await joke_preview(admin_id, pend["uid"], pend["kind"])
+            if notice is None:
+                try:
+                    await cq.message.delete()
+                except Exception:
+                    pass
+
+    elif act == "jgo":
+        notice = await joke_send(admin_id, arg)
+        if notice is None:
+            try:
+                await cq.message.delete()
+            except Exception:
+                pass
+
+    elif act == "jx":
+        joke_pending.pop(admin_id, None)
+        try:
+            await cq.message.delete()
+        except Exception:
+            pass
+        notice = "Отменено"
 
     elif act == "msg":
         admin_wait[admin_id] = ("msg", int(arg))
@@ -2079,7 +2468,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     elif act == "export":
         sent = 0
         for path in (DB_FILE, USERS_FILE, RESTR_FILE, INFO_FILE, ADMINS_FILE,
-                     AI_USAGE_FILE, AFK_FILE):
+                     AI_USAGE_FILE, AFK_FILE, JOKES_OFF_FILE):
             if os.path.exists(path):
                 try:
                     await bot.send_document(admin_id, FSInputFile(path))
