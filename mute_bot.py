@@ -606,6 +606,7 @@ def cache_message(m: Message) -> None:
     }
     while len(msg_cache) > CACHE_SIZE:
         msg_cache.popitem(last=False)
+    schedule_usage_backup()
 
 
 async def send_media(chat_id: int, kind: str, file_id: str, caption: str) -> None:
@@ -725,13 +726,15 @@ async def handle(m: Message, is_new: bool) -> None:
         history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text))
 
     # Сохранение сообщений собеседника (чтобы показать удалённые/изменённые)
-    # Не сохраняем сообщения тех, кто сам подключал бота: если двое с ботом
-    # переписываются, их анимации и команды видны в чужом подключении как
-    # «изменённые/удалённые» сообщения собеседника
+    # Сохраняем сообщения всех собеседников, включая админов и тех, кто сам
+    # подключал бота. Не сохраняем только то, что сделал сам бот (см. выше).
+    # Исключение: у тех, кто сам пользуется ботом, команды (.type, .кубик и т.п.)
+    # и их анимации не сохраняем — иначе они видны как «изменённые/удалённые»
+    is_bot_user = bool(m.from_user) and (
+        is_any_admin(m.from_user.id) or m.from_user.id in known_users["owners"]
+        or m.from_user.id in owners.values())
     if (not is_owner and m.chat.id not in chats and m.from_user
-            and (is_any_admin(m.from_user.id)
-                 or (m.from_user.id not in known_users["owners"]
-                     and m.from_user.id not in owners.values()))):
+            and not (is_bot_user and text.startswith("."))):
         if is_new:
             cache_message(m)
         else:
@@ -1015,8 +1018,10 @@ async def backup_usage() -> None:
     chat = _backup_chat()
     if chat is None:
         return
-    raw = json.dumps(ai_usage, ensure_ascii=False).encode("utf-8")
-    doc = BufferedInputFile(raw, "ai_usage.json")
+    state = {"ai_usage": ai_usage,
+             "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
+    raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
+    doc = BufferedInputFile(raw, "bot_state.json")
     try:
         if _usage_backup_msg:
             try:
@@ -1028,8 +1033,8 @@ async def backup_usage() -> None:
                     return
                 _usage_backup_msg = None   # сообщение удалено — создадим заново
         sent = await bot.send_document(
-            chat, BufferedInputFile(raw, "ai_usage.json"),
-            caption="💾 Резервная копия учёта токенов ИИ (не удаляй, закреплено)",
+            chat, BufferedInputFile(raw, "bot_state.json"),
+            caption="💾 Резервная копия бота: токены ИИ и кэш сообщений (не удаляй, закреплено)",
             disable_notification=True)
         _usage_backup_msg = sent.message_id
         await bot.pin_chat_message(chat, sent.message_id, disable_notification=True)
@@ -1045,18 +1050,25 @@ async def restore_usage() -> None:
         return
     try:
         pinned = (await bot.get_chat(chat)).pinned_message
-        if not pinned or not pinned.document or pinned.document.file_name != "ai_usage.json":
+        if (not pinned or not pinned.document
+                or pinned.document.file_name not in ("bot_state.json", "ai_usage.json")):
             return
         _usage_backup_msg = pinned.message_id
-        if ai_usage:   # файл на диске жив — оставляем его
-            return
         buf = io.BytesIO()
         await bot.download(pinned.document.file_id, destination=buf)
         data = json.loads(buf.getvalue().decode("utf-8"))
-        if isinstance(data, dict):
-            ai_usage.update(data)
+        if not isinstance(data, dict):
+            return
+        if "ai_usage" not in data and "msg_cache" not in data:   # старый формат: только токены
+            data = {"ai_usage": data}
+        if not ai_usage and isinstance(data.get("ai_usage"), dict):   # файл на диске жив — не трогаем
+            ai_usage.update(data["ai_usage"])
             _write_json(AI_USAGE_FILE, ai_usage)
             print("Учёт токенов восстановлен из Telegram")
+        if not msg_cache:
+            for conn, chat_id, mid, v in data.get("msg_cache", []):
+                msg_cache[(conn, chat_id, mid)] = v
+            print("Кэш сообщений восстановлен из Telegram:", len(msg_cache))
     except Exception as e:
         print("Не удалось восстановить токены:", e)
 
@@ -2627,12 +2639,12 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (TOKEN or "x:secret").split(":")
 
 
 async def on_startup(bot: Bot) -> None:
-    await restore_usage()
     await bot.set_webhook(
         f"{WEBHOOK_BASE.rstrip('/')}{WEBHOOK_PATH}",
         secret_token=WEBHOOK_SECRET,
         allowed_updates=dp.resolve_used_update_types(),
     )
+    await restore_usage()
 
 
 async def health(request: web.Request) -> web.Response:
