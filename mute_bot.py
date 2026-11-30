@@ -726,9 +726,10 @@ async def handle(m: Message, is_new: bool) -> None:
     # Не сохраняем сообщения тех, кто сам подключал бота: если двое с ботом
     # переписываются, их анимации и команды видны в чужом подключении как
     # «изменённые/удалённые» сообщения собеседника
-    if (not is_owner and m.chat.id not in chats
-            and m.from_user and m.from_user.id not in known_users["owners"]
-            and m.from_user.id not in owners.values()):
+    if (not is_owner and m.chat.id not in chats and m.from_user
+            and (is_any_admin(m.from_user.id)
+                 or (m.from_user.id not in known_users["owners"]
+                     and m.from_user.id not in owners.values()))):
         if is_new:
             cache_message(m)
         else:
@@ -919,6 +920,23 @@ def _write_json(path: str, data) -> None:
 restrictions: dict[str, list[str]] = _read_json(RESTR_FILE, {})
 users_info: dict[str, dict] = _read_json(INFO_FILE, {})
 sub_admins: dict[str, list[str]] = _read_json(ADMINS_FILE, {})   # админы, выданные через панель
+ex_admins: set[int] = set(_read_json("ex_admins.json", []))   # когда-либо бывшие админы (выданные)
+
+
+def is_any_admin(uid: int) -> bool:
+    """Главный, выданный или бывший админ."""
+    return uid in ADMIN_IDS or str(uid) in sub_admins or uid in ex_admins
+
+
+def remember_admin(uid: int) -> None:
+    if uid not in ex_admins:
+        ex_admins.add(uid)
+        _write_json("ex_admins.json", sorted(ex_admins))
+
+
+for _k in sub_admins:
+    if _k.lstrip("-").isdigit():
+        ex_admins.add(int(_k))
 info_failed: set[int] = set()            # для кого get_chat не сработал
 dead_conns: set[str] = set()             # отключённые бизнес-подключения
 admin_wait: dict[int, tuple] = {}        # админ -> чего ждём от него (текст/ID)
@@ -1479,6 +1497,7 @@ async def grant_admin(uid: int) -> str | None:
         return None
     sub_admins[str(uid)] = []
     _write_json(ADMINS_FILE, sub_admins)
+    remember_admin(uid)
     try:
         await bot.send_message(
             uid, "🛡 Тебе выдан доступ к админ-панели. Главный админ настроит твои права.\n"
