@@ -26,6 +26,7 @@
 """
 
 import asyncio
+import io
 import json
 import os
 import random
@@ -44,6 +45,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaDocument,
     Message,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -977,8 +979,86 @@ def record_usage(uid: int | None, data: dict, system: str, messages: list[dict],
         for old in sorted(ai_usage)[:-AI_USAGE_DAYS]:
             ai_usage.pop(old, None)
         _write_json(AI_USAGE_FILE, ai_usage)
+        schedule_usage_backup()
     except Exception as e:
         print("Не удалось записать токены:", e)
+
+
+# Файл на диске Render пропадает при перезапуске, поэтому копию учёта токенов
+# храним в Telegram: закреплённый документ в личном чате главного админа с ботом.
+USAGE_BACKUP_DELAY = 20              # сек. после последнего запроса (чтобы не слать на каждый)
+_usage_backup_msg: int | None = None
+_usage_backup_task: asyncio.Task | None = None
+
+
+def _backup_chat() -> int | None:
+    return min(ADMIN_IDS) if ADMIN_IDS else None
+
+
+def schedule_usage_backup() -> None:
+    global _usage_backup_task
+    if _backup_chat() is None or (_usage_backup_task and not _usage_backup_task.done()):
+        return
+    try:
+        _usage_backup_task = asyncio.get_running_loop().create_task(_usage_backup_later())
+    except RuntimeError:
+        pass
+
+
+async def _usage_backup_later() -> None:
+    await asyncio.sleep(USAGE_BACKUP_DELAY)
+    await backup_usage()
+
+
+async def backup_usage() -> None:
+    global _usage_backup_msg
+    chat = _backup_chat()
+    if chat is None:
+        return
+    raw = json.dumps(ai_usage, ensure_ascii=False).encode("utf-8")
+    doc = BufferedInputFile(raw, "ai_usage.json")
+    try:
+        if _usage_backup_msg:
+            try:
+                await bot.edit_message_media(
+                    InputMediaDocument(media=doc), chat_id=chat, message_id=_usage_backup_msg)
+                return
+            except TelegramBadRequest as e:
+                if "not modified" in str(e).lower():
+                    return
+                _usage_backup_msg = None   # сообщение удалено — создадим заново
+        sent = await bot.send_document(
+            chat, BufferedInputFile(raw, "ai_usage.json"),
+            caption="💾 Резервная копия учёта токенов ИИ (не удаляй, закреплено)",
+            disable_notification=True)
+        _usage_backup_msg = sent.message_id
+        await bot.pin_chat_message(chat, sent.message_id, disable_notification=True)
+    except Exception as e:
+        print("Не удалось сохранить копию токенов:", e)
+
+
+async def restore_usage() -> None:
+    """При старте: если файл пропал (перезапуск на Render) — берём копию из закрепа."""
+    global _usage_backup_msg
+    chat = _backup_chat()
+    if chat is None:
+        return
+    try:
+        pinned = (await bot.get_chat(chat)).pinned_message
+        if not pinned or not pinned.document or pinned.document.file_name != "ai_usage.json":
+            return
+        _usage_backup_msg = pinned.message_id
+        if ai_usage:   # файл на диске жив — оставляем его
+            return
+        buf = io.BytesIO()
+        await bot.download(pinned.document.file_id, destination=buf)
+        data = json.loads(buf.getvalue().decode("utf-8"))
+        if isinstance(data, dict):
+            ai_usage.update(data)
+            _write_json(AI_USAGE_FILE, ai_usage)
+            print("Учёт токенов восстановлен из Telegram")
+    except Exception as e:
+        print("Не удалось восстановить токены:", e)
 
 
 async def tokens_view(offset: int = 0) -> tuple[str, InlineKeyboardMarkup]:
@@ -2547,6 +2627,7 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (TOKEN or "x:secret").split(":")
 
 
 async def on_startup(bot: Bot) -> None:
+    await restore_usage()
     await bot.set_webhook(
         f"{WEBHOOK_BASE.rstrip('/')}{WEBHOOK_PATH}",
         secret_token=WEBHOOK_SECRET,
@@ -2571,6 +2652,7 @@ def run_webhook() -> None:
 
 async def run_polling() -> None:
     await bot.delete_webhook()
+    await restore_usage()
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
