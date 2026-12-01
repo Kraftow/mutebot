@@ -593,7 +593,7 @@ def extract_media(m: Message) -> tuple[str | None, str | None]:
     return None, None
 
 
-def cache_message(m: Message) -> None:
+def cache_message(m: Message, own: bool = False) -> None:
     if not SAVE_DELETED:
         return
     kind, file_id = extract_media(m)
@@ -603,6 +603,11 @@ def cache_message(m: Message) -> None:
     msg_cache[(m.business_connection_id, m.chat.id, m.message_id)] = {
         "name": m.from_user.full_name if m.from_user else "Собеседник",
         "text": text, "kind": kind, "file_id": file_id,
+        "own": own,                                  # True — написал владелец аккаунта
+        "chat_id": m.chat.id,                        # с кем ведётся диалог
+        "chat_name": m.chat.full_name or m.chat.title or str(m.chat.id),
+        "chat_username": m.chat.username,
+        "date": int(m.date.timestamp()) if m.date else int(time.time()),
     }
     while len(msg_cache) > CACHE_SIZE:
         msg_cache.popitem(last=False)
@@ -632,8 +637,8 @@ async def notify_edit(m: Message) -> None:
     new_text = m.text or m.caption or ""
     if not SAVE_DELETED or not saved:
         return
-    if (m.business_connection_id, m.message_id) in bot_touched:
-        saved["text"] = new_text   # изменил бот — молча обновляем
+    if (m.business_connection_id, m.message_id) in bot_touched or saved.get("own"):
+        saved["text"] = new_text   # изменил бот или сам владелец — молча обновляем
         return
     if saved["text"] == new_text:
         return
@@ -733,10 +738,10 @@ async def handle(m: Message, is_new: bool) -> None:
     is_bot_user = bool(m.from_user) and (
         is_any_admin(m.from_user.id) or m.from_user.id in known_users["owners"]
         or m.from_user.id in owners.values())
-    if (not is_owner and m.chat.id not in chats and m.from_user
+    if (m.chat.id not in chats and m.from_user
             and not (is_bot_user and text.startswith("."))):
         if is_new:
-            cache_message(m)
+            cache_message(m, own=is_owner)
         else:
             await notify_edit(m)
 
@@ -834,6 +839,8 @@ async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
     for msg_id in event.message_ids:
         saved = msg_cache.pop((conn_id, event.chat.id, msg_id), None)
         if not saved or (conn_id, msg_id) in bot_touched:   # удалил сам бот
+            continue
+        if saved.get("own"):                                # владелец удалил своё — не уведомляем
             continue
         head = f"🗑 {saved['name']} удалил(а) сообщение"
         try:
@@ -1804,7 +1811,7 @@ async def business_restrict_middleware(handler, event: Message, data: dict):
         await notify_restricted(event, RESTRICTED_TEXT)
         return
     result = await handler(event, data)
-    if "saved" in restr and not is_owner:    # не сохраняем сообщения для «удалённых»
+    if "saved" in restr:    # не сохраняем сообщения для «удалённых»
         msg_cache.pop((conn_id, event.chat.id, event.message_id), None)
     return result
 
