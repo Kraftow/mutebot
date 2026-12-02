@@ -1,2 +1,3 @@
 aiogram>=3.20
 Pillow
+edge-tts
