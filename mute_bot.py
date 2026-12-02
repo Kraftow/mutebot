@@ -14,7 +14,8 @@
   .афк текст      — автоответ своим текстом (один раз на чат)
   .афк ии [контекст] — ИИ отвечает собеседникам за тебя, пока ты занят
                     («.афк ии на паре до 15:00»)
-  .рисуй промпт   — нарисовать картинку по описанию
+  .рисуй промпт   — нарисовать картинку по описанию (главные админы выбирают
+                    сервис кнопками, остальные — сразу бесплатный Cloudflare)
   .озвучь [текст] — озвучить текст (или сообщение, на которое ответил) голосовым
   .объясни        — ИИ объяснит смысл/сленг сообщения (ответом на него);
                     ответ приходит в чат с ботом, собеседник не видит
@@ -842,42 +843,89 @@ async def img_pollinations(prompt: str) -> bytes:
     raise RuntimeError(f"Pollinations: {reason}")
 
 
-async def draw_cmd(m: Message) -> None:
-    conn_id, chat_id = m.business_connection_id, m.chat.id
-    prompt = cmd_arg(m) or source_text(m)
-    if not prompt:
-        await temp_notice(m, "⚠️ Напиши: .рисуй описание картинки")
-        return
-    msg_id = await replace_text(m, "🎨 Рисую...")
+draw_pending: dict[str, dict] = {}     # токен -> данные запроса, пока админ выбирает сервис
+DRAW_CHOICE_TTL = 60                   # сколько секунд ждём выбор
+
+
+async def run_draw(conn_id: str, chat_id: int, msg_id: int, prompt: str,
+                   owner_id: int, provider: str) -> None:
+    """provider: "cf" — Cloudflare (бесплатно), "pl" — Pollinations (платно, за кредиты)."""
     if IMG_ENHANCE:
         better = await ask_ai([{"role": "user", "content": prompt[:500]}], AI_SYSTEM_IMG,
-                              uid=await get_owner_id(conn_id))
+                              uid=owner_id)
         if not better.startswith("⚠️"):
             prompt = better.strip().strip('"')
-
-    has_cf = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
-    providers = ([img_cloudflare] if has_cf else []) + [img_pollinations]
-    reasons: list[str] = []
     data = None
-    for fn in providers:
-        try:
-            data = await fn(prompt)
-            break
-        except Exception as e:
-            reasons.append(str(e) or type(e).__name__)
-
     try:
-        if not data:
-            text = "; ".join(reasons)
-            if not has_cf:
-                text += ". Подключи бесплатный Cloudflare: CF_ACCOUNT_ID и CF_API_TOKEN"
-            raise RuntimeError(text)
+        if provider == "cf":
+            if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+                raise RuntimeError("бесплатная генерация не настроена (CF_ACCOUNT_ID, CF_API_TOKEN)")
+            data = await img_cloudflare(prompt)
+        else:
+            data = await img_pollinations(prompt)
+        print(f"Нарисовал: {'Cloudflare' if provider == 'cf' else 'Pollinations'}")
         await delete_msg(conn_id, msg_id, chat_id)
         await bot.send_photo(chat_id, BufferedInputFile(data, "image.jpg"),
                              business_connection_id=conn_id)
     except Exception as e:
         mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось нарисовать: {e}"[:300])
         asyncio.create_task(delete_later(conn_id, mid, 10))
+
+
+async def draw_expire(token: str) -> None:
+    await asyncio.sleep(DRAW_CHOICE_TTL)
+    p = draw_pending.pop(token, None)
+    if p:                                   # не выбрали вовремя — убираем кнопки
+        await delete_msg(p["conn_id"], p["msg_id"], p["chat_id"])
+
+
+async def draw_cmd(m: Message) -> None:
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    prompt = cmd_arg(m) or source_text(m)
+    if not prompt:
+        await temp_notice(m, "⚠️ Напиши: .рисуй описание картинки")
+        return
+    owner_id = await get_owner_id(conn_id)
+
+    if owner_id in ADMIN_IDS:               # главным админам — выбор сервиса кнопками
+        token = f"{random.getrandbits(32):08x}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🆓 Cloudflare (бесплатно)", callback_data=f"draw:{token}:cf")],
+            [InlineKeyboardButton(text="💎 Pollinations (кредиты)", callback_data=f"draw:{token}:pl")],
+            [InlineKeyboardButton(text="✖️ Отмена", callback_data=f"draw:{token}:x")],
+        ])
+        msg_id = await replace_text(m, "🎨 Чем рисовать?", kb)
+        draw_pending[token] = {"conn_id": conn_id, "chat_id": chat_id, "msg_id": msg_id,
+                               "prompt": prompt, "owner_id": owner_id}
+        asyncio.create_task(draw_expire(token))
+        return
+
+    msg_id = await replace_text(m, "🎨 Рисую...")       # остальным — сразу бесплатный сервис
+    await run_draw(conn_id, chat_id, msg_id, prompt, owner_id, "cf")
+
+
+@dp.callback_query(F.data.startswith("draw:"))
+async def on_draw_choice(cq: CallbackQuery) -> None:
+    try:
+        _, token, choice = cq.data.split(":", 2)
+    except ValueError:
+        await cq.answer()
+        return
+    p = draw_pending.get(token)
+    if not p:
+        await cq.answer("Время вышло, напиши команду ещё раз", show_alert=True)
+        return
+    if cq.from_user.id != p["owner_id"]:    # кнопки видит и собеседник — нажать может только владелец
+        await cq.answer("Выбирать может только владелец чата", show_alert=True)
+        return
+    draw_pending.pop(token, None)
+    await cq.answer()
+    if choice == "x":
+        await delete_msg(p["conn_id"], p["msg_id"], p["chat_id"])
+        return
+    msg_id = await set_text(p["conn_id"], p["chat_id"], p["msg_id"], "🎨 Рисую...")
+    asyncio.create_task(run_draw(p["conn_id"], p["chat_id"], msg_id, p["prompt"],
+                                 p["owner_id"], "pl" if choice == "pl" else "cf"))
 
 
 # --- .озвучь ---
