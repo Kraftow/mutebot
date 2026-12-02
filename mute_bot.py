@@ -114,8 +114,10 @@ CRYPTO_LIST = {                                     # id на CoinGecko -> по�
     "the-open-network": "TON", "solana": "SOL",
 }
 
-# .рисуй — генерация картинок (по умолчанию бесплатный Pollinations, ключ не нужен)
-IMG_API_URL = os.getenv("IMG_API_URL", "https://image.pollinations.ai/prompt/")
+# .рисуй — генерация картинок через Pollinations (лучше задать IMG_API_KEY)
+IMG_API_URL = os.getenv("IMG_API_URL", "https://gen.pollinations.ai/image/")
+IMG_API_KEY = os.getenv("IMG_API_KEY")               # ключ с enter.pollinations.ai (бесплатный)
+IMG_FALLBACK_URL = "https://image.pollinations.ai/prompt/"   # старый адрес, пробуем если новый не ответил
 IMG_MODEL = os.getenv("IMG_MODEL", "flux")
 IMG_SIZE = int(os.getenv("IMG_SIZE", "1024"))
 IMG_ENHANCE = os.getenv("IMG_ENHANCE", "1") == "1"   # ИИ переводит и улучшает промпт
@@ -790,22 +792,43 @@ async def draw_cmd(m: Message) -> None:
                               uid=await get_owner_id(conn_id))
         if not better.startswith("⚠️"):
             prompt = better.strip().strip('"')
+    q = quote(prompt[:700])
+    params = (f"?width={IMG_SIZE}&height={IMG_SIZE}&nologo=true&model={IMG_MODEL}"
+              f"&seed={random.randint(1, 10**6)}")
+    headers = {"Authorization": f"Bearer {IMG_API_KEY}"} if IMG_API_KEY else {}
+    bases = [IMG_API_URL]
+    if IMG_API_URL.startswith("https://gen.pollinations.ai"):
+        bases.append(IMG_FALLBACK_URL)
+    reason = "неизвестная ошибка"
+    data = None
+    async with aiohttp.ClientSession() as s:
+        for base in bases:
+            try:
+                async with s.get(base + q + params, headers=headers,
+                                 timeout=aiohttp.ClientTimeout(total=120)) as r:
+                    body = await r.read()
+                    if r.status == 200 and r.headers.get("Content-Type", "").startswith("image/") \
+                            and len(body) > 1000:
+                        data = body
+                        break
+                    reason = f"HTTP {r.status}"
+                    if r.status in (401, 403):
+                        reason += " — нужен ключ IMG_API_KEY (enter.pollinations.ai)"
+                    elif r.status == 429:
+                        reason += " — слишком много запросов, подожди"
+                    print("Ошибка .рисуй:", base, r.status, body[:200])
+            except Exception as e:
+                reason = str(e) or type(e).__name__
+                print("Ошибка .рисуй:", base, e)
     try:
-        url = (f"{IMG_API_URL}{quote(prompt[:700])}?width={IMG_SIZE}&height={IMG_SIZE}"
-               f"&nologo=true&model={IMG_MODEL}&seed={random.randint(1, 10**6)}")
-        async with aiohttp.ClientSession() as s:
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
-                data = await r.read()
-                ctype = r.headers.get("Content-Type", "")
-        if not ctype.startswith("image/") or len(data) < 1000:
-            raise RuntimeError("сервис не вернул картинку")
+        if not data:
+            raise RuntimeError(reason)
         await delete_msg(conn_id, msg_id, chat_id)
         await bot.send_photo(chat_id, BufferedInputFile(data, "image.jpg"),
                              business_connection_id=conn_id)
     except Exception as e:
-        print("Ошибка .рисуй:", e)
         mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось нарисовать: {e}")
-        asyncio.create_task(delete_later(conn_id, mid, 6))
+        asyncio.create_task(delete_later(conn_id, mid, 8))
 
 
 # --- .озвучь ---
