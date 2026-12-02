@@ -75,7 +75,7 @@ STOP_CMDS = {".стоп", ".stop"}
 HELP_CMDS = {".хелп", ".help", ".команды"}
 DRAW_CMDS = {".рисуй", ".draw", ".img"}
 TTS_CMDS = {".озвучь", ".say", ".tts"}
-EXPLAIN_CMDS = {".объясни", ".explain"}
+EXPLAIN_CMDS = {".объясни", ".обьясни", ".обясни", ".explain"}   # с ъ, с ь и без
 FIX_CMDS = {".исправь", ".fix"}
 
 MUTE_TEXT = "🔇 Пользователь замучен"
