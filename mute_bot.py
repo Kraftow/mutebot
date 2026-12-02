@@ -32,6 +32,7 @@
 """
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -114,10 +115,16 @@ CRYPTO_LIST = {                                     # id на CoinGecko -> по�
     "the-open-network": "TON", "solana": "SOL",
 }
 
-# .рисуй — генерация картинок через Pollinations (лучше задать IMG_API_KEY)
+# .рисуй — сначала Cloudflare (бесплатно), потом Pollinations (платный кредитами)
 IMG_API_URL = os.getenv("IMG_API_URL", "https://gen.pollinations.ai/image/")
 IMG_API_KEY = os.getenv("IMG_API_KEY")               # ключ с enter.pollinations.ai (бесплатный)
 IMG_FALLBACK_URL = "https://image.pollinations.ai/prompt/"   # старый адрес, пробуем если новый не ответил
+# Бесплатная генерация через Cloudflare Workers AI (FLUX.1 schnell, ~10 000 нейронов в день бесплатно).
+# Нужны CF_ACCOUNT_ID и CF_API_TOKEN (dash.cloudflare.com → AI → Workers AI → Use REST API)
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
+CF_API_TOKEN = os.getenv("CF_API_TOKEN")
+CF_IMG_MODEL = os.getenv("CF_IMG_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+CF_IMG_STEPS = max(1, min(int(os.getenv("CF_IMG_STEPS", "4")), 8))   # меньше шагов — дешевле
 IMG_MODEL = os.getenv("IMG_MODEL", "flux")
 IMG_SIZE = int(os.getenv("IMG_SIZE", "1024"))
 IMG_ENHANCE = os.getenv("IMG_ENHANCE", "1") == "1"   # ИИ переводит и улучшает промпт
@@ -780,6 +787,61 @@ def source_text(m: Message) -> str:
 
 
 # --- .рисуй ---
+async def img_cloudflare(prompt: str) -> bytes:
+    url = (f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+           f"/ai/run/{CF_IMG_MODEL}")
+    async with aiohttp.ClientSession() as s:
+        async with s.post(url, headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+                          json={"prompt": prompt[:2000], "steps": CF_IMG_STEPS},
+                          timeout=aiohttp.ClientTimeout(total=120)) as r:
+            status = r.status
+            data = await r.json(content_type=None)
+    if isinstance(data, dict) and data.get("success"):
+        img = (data.get("result") or {}).get("image")
+        if img:
+            return base64.b64decode(img)
+    err = ""
+    if isinstance(data, dict) and data.get("errors"):
+        err = str(data["errors"][0].get("message", ""))
+    print("Ошибка Cloudflare:", status, data)
+    low = err.lower()
+    if "neuron" in low or "allocation" in low or "daily" in low or status == 429:
+        raise RuntimeError("Cloudflare: дневной бесплатный лимит исчерпан, завтра сбросится")
+    if status in (401, 403) or "auth" in low or "token" in low:
+        raise RuntimeError("Cloudflare: неверный токен или нет права Workers AI")
+    raise RuntimeError(f"Cloudflare: {err or 'HTTP ' + str(status)}")
+
+
+async def img_pollinations(prompt: str) -> bytes:
+    q = quote(prompt[:700])
+    params = (f"?width={IMG_SIZE}&height={IMG_SIZE}&nologo=true&model={IMG_MODEL}"
+              f"&seed={random.randint(1, 10**6)}")
+    headers = {"Authorization": f"Bearer {IMG_API_KEY}"} if IMG_API_KEY else {}
+    bases = [IMG_API_URL]
+    if IMG_API_URL.startswith("https://gen.pollinations.ai"):
+        bases.append(IMG_FALLBACK_URL)
+    reason = "неизвестная ошибка"
+    async with aiohttp.ClientSession() as s:
+        for base in bases:
+            try:
+                async with s.get(base + q + params, headers=headers,
+                                 timeout=aiohttp.ClientTimeout(total=60)) as r:
+                    body = await r.read()
+                    if (r.status == 200 and len(body) > 1000
+                            and r.headers.get("Content-Type", "").startswith("image/")):
+                        return body
+                    reason = f"HTTP {r.status}"
+                    if r.status in (401, 402, 403):
+                        reason += " (нужен ключ/кредиты)"
+                    elif r.status == 429:
+                        reason += " (слишком много запросов)"
+                    print("Ошибка Pollinations:", base, r.status, body[:200])
+            except Exception as e:
+                reason = str(e) or type(e).__name__
+                print("Ошибка Pollinations:", base, e)
+    raise RuntimeError(f"Pollinations: {reason}")
+
+
 async def draw_cmd(m: Message) -> None:
     conn_id, chat_id = m.business_connection_id, m.chat.id
     prompt = cmd_arg(m) or source_text(m)
@@ -792,43 +854,30 @@ async def draw_cmd(m: Message) -> None:
                               uid=await get_owner_id(conn_id))
         if not better.startswith("⚠️"):
             prompt = better.strip().strip('"')
-    q = quote(prompt[:700])
-    params = (f"?width={IMG_SIZE}&height={IMG_SIZE}&nologo=true&model={IMG_MODEL}"
-              f"&seed={random.randint(1, 10**6)}")
-    headers = {"Authorization": f"Bearer {IMG_API_KEY}"} if IMG_API_KEY else {}
-    bases = [IMG_API_URL]
-    if IMG_API_URL.startswith("https://gen.pollinations.ai"):
-        bases.append(IMG_FALLBACK_URL)
-    reason = "неизвестная ошибка"
+
+    has_cf = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+    providers = ([img_cloudflare] if has_cf else []) + [img_pollinations]
+    reasons: list[str] = []
     data = None
-    async with aiohttp.ClientSession() as s:
-        for base in bases:
-            try:
-                async with s.get(base + q + params, headers=headers,
-                                 timeout=aiohttp.ClientTimeout(total=120)) as r:
-                    body = await r.read()
-                    if r.status == 200 and r.headers.get("Content-Type", "").startswith("image/") \
-                            and len(body) > 1000:
-                        data = body
-                        break
-                    reason = f"HTTP {r.status}"
-                    if r.status in (401, 403):
-                        reason += " — нужен ключ IMG_API_KEY (enter.pollinations.ai)"
-                    elif r.status == 429:
-                        reason += " — слишком много запросов, подожди"
-                    print("Ошибка .рисуй:", base, r.status, body[:200])
-            except Exception as e:
-                reason = str(e) or type(e).__name__
-                print("Ошибка .рисуй:", base, e)
+    for fn in providers:
+        try:
+            data = await fn(prompt)
+            break
+        except Exception as e:
+            reasons.append(str(e) or type(e).__name__)
+
     try:
         if not data:
-            raise RuntimeError(reason)
+            text = "; ".join(reasons)
+            if not has_cf:
+                text += ". Подключи бесплатный Cloudflare: CF_ACCOUNT_ID и CF_API_TOKEN"
+            raise RuntimeError(text)
         await delete_msg(conn_id, msg_id, chat_id)
         await bot.send_photo(chat_id, BufferedInputFile(data, "image.jpg"),
                              business_connection_id=conn_id)
     except Exception as e:
-        mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось нарисовать: {e}")
-        asyncio.create_task(delete_later(conn_id, mid, 8))
+        mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось нарисовать: {e}"[:300])
+        asyncio.create_task(delete_later(conn_id, mid, 10))
 
 
 # --- .озвучь ---
