@@ -154,12 +154,13 @@ VIDEO_PL_LTX = os.getenv("VIDEO_PL_LTX", "ltx-2")
 VIDEO_PL_SEED = os.getenv("VIDEO_PL_SEED", "seedance")
 HF_TOKEN = os.getenv("HF_TOKEN")
 HF_VIDEO_PROVIDER = os.getenv("HF_VIDEO_PROVIDER", "fal-ai")
-HF_VIDEO_WAN = os.getenv("HF_VIDEO_WAN", "Wan-AI/Wan2.2-T2V-A14B")
-# Можно несколько вариантов через запятую в виде провайдер|модель — бот пробует по очереди,
-# пока не найдётся поддерживаемый (auto — провайдера подберёт сам Hugging Face)
-HF_VIDEO_LTX = os.getenv(
-    "HF_VIDEO_LTX",
-    "fal-ai|Lightricks/LTX-Video-0.9.8-13B-distilled,auto|Lightricks/LTX-Video")
+# Варианты через запятую в виде провайдер|модель — бот пробует по очереди, пока не найдётся рабочий
+HF_VIDEO_WAN = os.getenv(
+    "HF_VIDEO_WAN",
+    "fal-ai|Wan-AI/Wan2.2-T2V-A14B,fal-ai|Wan-AI/Wan2.2-TI2V-5B")
+HF_VIDEO_LITE = os.getenv(          # облегчённая (и дешевле): Wan 2.2 5B
+    "HF_VIDEO_LITE",
+    "fal-ai|Wan-AI/Wan2.2-TI2V-5B,fal-ai|Wan-AI/Wan2.1-T2V-1.3B")
 VIDEO_ASPECT = os.getenv("VIDEO_ASPECT", "16:9")             # 16:9 или 9:16
 VIDEO_DURATION = int(os.getenv("VIDEO_DURATION", "4"))       # сек, для Pollinations
 VIDEO_ENHANCE = os.getenv("VIDEO_ENHANCE", "1") == "1"       # ИИ улучшает промпт
@@ -981,34 +982,82 @@ async def on_draw_choice(cq: CallbackQuery) -> None:
 
 
 # --- .видео (только главные админы) ---
+def _pl_error_text(body: bytes) -> str:
+    """Достаёт понятный текст ошибки из ответа Pollinations."""
+    try:
+        data = json.loads(body.decode("utf-8", "ignore"))
+        if isinstance(data, dict):
+            err = data.get("error", data)
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("details") or err
+            return str(err)[:160]
+    except Exception:
+        pass
+    return body.decode("utf-8", "ignore").strip()[:160]
+
+
+async def pl_video_models(session: aiohttp.ClientSession, headers: dict) -> str:
+    """Список доступных видео-моделей (для подсказки при ошибке модели)."""
+    try:
+        async with session.get(VIDEO_PL_URL + "models", headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+            data = await r.json(content_type=None)
+        items = data if isinstance(data, list) else data.get("models", [])
+        names = [(x.get("name") if isinstance(x, dict) else str(x)) for x in items]
+        return ", ".join(n for n in names if n)[:150]
+    except Exception:
+        return ""
+
+
 async def video_pollinations(prompt: str, model: str) -> bytes:
     if not IMG_API_KEY:
         raise RuntimeError("не задан IMG_API_KEY (бесплатный ключ на enter.pollinations.ai)")
-    params = (f"?model={quote(model)}&duration={VIDEO_DURATION}"
-              f"&aspectRatio={quote(VIDEO_ASPECT)}&seed={random.randint(1, 10**6)}")
     headers = {"Authorization": f"Bearer {IMG_API_KEY}"}
+    base = VIDEO_PL_URL + quote(prompt[:700])
+    seed = random.randint(1, 10**6)
+    attempts = [   # сначала со всеми параметрами, при 400 — только с моделью
+        f"?model={quote(model)}&duration={VIDEO_DURATION}&aspectRatio={quote(VIDEO_ASPECT)}&seed={seed}",
+        f"?model={quote(model)}",
+    ]
     async with aiohttp.ClientSession() as s:
-        async with s.get(VIDEO_PL_URL + quote(prompt[:700]) + params, headers=headers,
-                         timeout=aiohttp.ClientTimeout(total=VIDEO_TIMEOUT)) as r:
-            body = await r.read()
-            ctype = r.headers.get("Content-Type", "")
-            if r.status == 200 and len(body) > 5000 and ctype.startswith("video/"):
-                return body
-            print("Ошибка Pollinations (видео):", model, r.status, body[:200])
-            reason = f"HTTP {r.status}"
-            if r.status in (401, 403):
-                reason += " (неверный ключ или нет доступа к модели)"
-            elif r.status == 402:
-                reason += " (кредиты закончились)"
-            elif r.status == 429:
-                reason += " (слишком много запросов)"
-            raise RuntimeError(f"Pollinations: {reason}")
+        reason = "неизвестная ошибка"
+        for n, params in enumerate(attempts):
+            async with s.get(base + params, headers=headers,
+                             timeout=aiohttp.ClientTimeout(total=VIDEO_TIMEOUT)) as r:
+                body = await r.read()
+                ctype = r.headers.get("Content-Type", "")
+                if r.status == 200 and len(body) > 5000 and ctype.startswith("video/"):
+                    return body
+                print("Ошибка Pollinations (видео):", model, r.status, body[:300])
+                detail = _pl_error_text(body)
+                reason = f"HTTP {r.status}"
+                if r.status == 400 and n == 0:
+                    continue                      # повтор без duration/aspectRatio
+                if r.status in (401, 403):
+                    reason += " (неверный ключ или нет доступа к модели)"
+                elif r.status == 402:
+                    reason += " (кредиты закончились)"
+                elif r.status == 429:
+                    reason += " (слишком много запросов)"
+                elif detail:
+                    reason += f": {detail}"
+                if r.status in (400, 404):
+                    avail = await pl_video_models(s, headers)
+                    if avail:
+                        reason += f". Доступные модели: {avail}"
+                break
+    raise RuntimeError(f"Pollinations: {reason}")
 
 
 def _hf_video_sync(prompt: str, provider: str, model: str) -> bytes:
     from huggingface_hub import InferenceClient     # pip install huggingface_hub
-    client = InferenceClient(provider=provider, api_key=HF_TOKEN)
-    return client.text_to_video(prompt, model=model)
+    try:
+        client = InferenceClient(provider=provider, api_key=HF_TOKEN)
+        return client.text_to_video(prompt, model=model)
+    except StopIteration:
+        # huggingface_hub не нашёл провайдера для модели; наружу StopIteration из потока
+        # выпускать нельзя (asyncio падает), поэтому превращаем в обычную ошибку
+        raise RuntimeError(f"model {model} is not supported by provider {provider}")
 
 
 async def video_hf(prompt: str, model: str) -> bytes:
@@ -1047,7 +1096,7 @@ VIDEO_PROVIDERS = {       # код кнопки -> (подпись, имя дл�
     "pl": ("🌸 Pollinations · LTX-2", "Pollinations LTX-2", video_pollinations, VIDEO_PL_LTX),
     "ps": ("🌸 Pollinations · Seedance", "Pollinations Seedance", video_pollinations, VIDEO_PL_SEED),
     "hw": ("🤗 Hugging Face · Wan 2.2", "HF Wan 2.2", video_hf, HF_VIDEO_WAN),
-    "hl": ("🤗 Hugging Face · LTX-Video", "HF LTX-Video", video_hf, HF_VIDEO_LTX),
+    "hl": ("🤗 Hugging Face · Wan 2.2 Lite", "HF Wan 2.2 Lite", video_hf, HF_VIDEO_LITE),
 }
 video_pending: dict[str, dict] = {}
 VIDEO_CHOICE_TTL = 60
