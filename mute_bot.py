@@ -36,7 +36,7 @@
 Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts huggingface_hub)
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
 Необязательные запасные ИИ (выбираются в админ-панели → 🧠 ИИ-провайдер):
-  GEMINI_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY (+ *_MODEL при желании)
+  GEMINI_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY (+ *_MODEL при желании)
 """
 
 import asyncio
@@ -45,8 +45,9 @@ import io
 import json
 import os
 import random
+import re
 from collections import OrderedDict, defaultdict, deque
-from html import escape as html_escape
+from html import escape as html_escape, unescape as html_unescape
 from urllib.parse import quote
 
 import aiohttp
@@ -54,7 +55,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
@@ -198,6 +199,17 @@ AI_PROVIDERS: dict[str, dict] = {
                    "url": "https://openrouter.ai/api/v1/chat/completions",
                    "key": os.getenv("OPENROUTER_API_KEY"),
                    "model": os.getenv("OPENROUTER_MODEL", "openrouter/free")},
+    # DeepSeek: если задан DEEPSEEK_API_KEY — идём напрямую на api.deepseek.com (платно, но копейки),
+    # иначе бесплатно через OpenRouter тем же OPENROUTER_API_KEY (модель с суффиксом :free).
+    "deepseek": ({"label": "🐋 DeepSeek", "env": "DEEPSEEK_API_KEY",
+                  "url": "https://api.deepseek.com/chat/completions",
+                  "key": os.getenv("DEEPSEEK_API_KEY"),
+                  "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat")}
+                 if os.getenv("DEEPSEEK_API_KEY") else
+                 {"label": "🐋 DeepSeek (бесплатно)", "env": "OPENROUTER_API_KEY",
+                  "url": "https://openrouter.ai/api/v1/chat/completions",
+                  "key": os.getenv("OPENROUTER_API_KEY"),
+                  "model": os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4-flash:free")}),
 }
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
@@ -225,6 +237,15 @@ AI_SYSTEM_CHAT = (
     "Ты дружелюбный и полезный ассистент в Telegram. Отвечай на языке пользователя, "
     "по делу и без лишней воды. Не используй Markdown-разметку и таблицы — "
     "пиши обычным текстом, списки можно делать через дефис."
+)
+
+AI_SYSTEM_CODE = (
+    "Ты опытный программист-помощник в Telegram. Отвечай на языке пользователя, по делу. "
+    "Весь код оформляй в блоках ```язык ... ``` (указывай язык), не обрывай код на полуслове — "
+    "давай полный рабочий вариант. Вне блоков кода допустимы только **жирный** и `инлайн-код`: "
+    "без заголовков #, таблиц и прочей Markdown-разметки. После кода коротко поясни, что он делает "
+    "и как запустить, если это неочевидно. Если нужно исправить чужой код — покажи исправленную "
+    "версию и перечисли, что поменял."
 )
 
 AI_SYSTEM_EXPLAIN = (
@@ -322,6 +343,7 @@ START_TEXT = (
     ".хелп — список команд\n\n"
     "💬 Чат с ИИ\n"
     "Просто напиши мне любое сообщение здесь — я отвечу.\n"
+    "👨‍💻 /code — режим программиста (код в блоках с копированием), /code вопрос — разовый запрос\n"
     "🖼 Пришли мне фото с подписью — отредактирую его по описанию\n"
     "/new — начать разговор заново"
 )
@@ -332,6 +354,9 @@ dp = Dispatcher()
 spam_tasks: dict[tuple[str, int], asyncio.Task] = {}
 history: dict[tuple[str, int], deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
 chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
+CODE_HISTORY = 30                                       # режим /code помнит больше сообщений
+code_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=CODE_HISTORY))
+code_mode: set[int] = set()                             # чаты, где включён режим кода (в памяти)
 owners: dict[str, int] = {}   # business_connection_id -> id владельца аккаунта
 
 
@@ -522,7 +547,8 @@ async def start_spam(m: Message) -> None:
 
 
 # ---------- ИИ ----------
-async def ask_ai(messages: list[dict], system: str, uid: int | None = None) -> str:
+async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
+                 timeout: int = 90) -> str:
     cfg = current_ai()                       # выбранный в админ-панели ИИ
     if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
@@ -536,7 +562,7 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None) -> s
         async with aiohttp.ClientSession() as s:
             async with s.post(
                 cfg["url"], json=payload, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=90),
+                timeout=aiohttp.ClientTimeout(total=timeout),
             ) as r:
                 data = await r.json(content_type=None)
         # Gemini при ошибках отдаёт список [{"error": {...}}]
@@ -3355,6 +3381,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     elif act == "aireset":
         n = len(chat_history)
         chat_history.clear()
+        code_history.clear()
         history.clear()
         notice = f"Сброшено ИИ-диалогов: {n}"
 
@@ -3491,9 +3518,119 @@ async def on_id(m: Message) -> None:
     await m.answer(f"Твой Telegram ID: {m.from_user.id}")
 
 
+def _md_inline(t: str) -> str:
+    """`код` и **жирный** → HTML Telegram; остальное экранируется."""
+    out = []
+    for i, part in enumerate(re.split(r"(`[^`\n]+`)", t)):
+        if i % 2:
+            out.append("<code>" + html_escape(part[1:-1], quote=False) + "</code>")
+        else:
+            out.append(re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>",
+                              html_escape(part, quote=False)))
+    return "".join(out)
+
+
+_FENCE_RE = re.compile(r"```[ \t]*([\w+#.-]*)[ \t]*\n?(.*?)(?:```|\Z)", re.S)
+
+
+def _code_units(lang: str, code: str, limit: int) -> list[str]:
+    """Блок кода → куски <pre><code>, каждый влезает в сообщение; режем по строкам."""
+    head = f'<pre><code class="language-{lang}">' if lang else "<pre><code>"
+    tail = "</code></pre>"
+    room = limit - len(head) - len(tail)
+    lines: list[str] = []
+    for line in code.strip("\n").split("\n"):
+        esc = html_escape(line, quote=False)
+        if len(esc) <= room:
+            lines.append(esc)
+        else:                                   # сверхдлинная строка — режем как есть
+            step = max(1, room // 6)
+            lines += [html_escape(line[i:i + step], quote=False) for i in range(0, len(line), step)]
+    units, cur, size = [], [], 0
+    for esc in lines:
+        if cur and size + len(esc) + 1 > room:
+            units.append(head + "\n".join(cur) + tail)
+            cur, size = [], 0
+        cur.append(esc)
+        size += len(esc) + 1
+    if cur:
+        units.append(head + "\n".join(cur) + tail)
+    return units
+
+
+def render_code_reply(text: str, limit: int = 3500) -> list[str]:
+    """Ответ ИИ с ```блоками``` → список HTML-сообщений для Telegram (код копируется тапом)."""
+    units: list[str] = []
+    pos = 0
+    for mt in _FENCE_RE.finditer(text):
+        for line in text[pos:mt.start()].strip("\n").split("\n"):
+            for i in range(0, max(len(line), 1), 1500):
+                units.append(_md_inline(line[i:i + 1500]))
+        if mt.group(2).strip():
+            units += _code_units(mt.group(1), mt.group(2), limit)
+        pos = mt.end()
+    for line in text[pos:].strip("\n").split("\n"):
+        for i in range(0, max(len(line), 1), 1500):
+            units.append(_md_inline(line[i:i + 1500]))
+    msgs, cur = [], ""
+    for u in units:
+        if cur and len(cur) + 1 + len(u) > limit:
+            msgs.append(cur)
+            cur = u
+        else:
+            cur = f"{cur}\n{u}" if cur else u
+    if cur.strip():
+        msgs.append(cur)
+    return msgs or ["…"]
+
+
+async def send_code_answer(m: Message, answer: str) -> None:
+    for part in render_code_reply(answer):
+        try:
+            await m.answer(part, parse_mode="HTML")
+        except TelegramBadRequest:             # вдруг разметка сломалась — шлём простым текстом
+            await m.answer(html_unescape(re.sub(r"<[^>]+>", "", part)), parse_mode=None)
+
+
+async def code_answer(m: Message, prompt: str) -> None:
+    hist = code_history[m.chat.id]
+    hist.append({"role": "user", "content": prompt})
+    await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
+    answer = await ask_ai(list(hist), AI_SYSTEM_CODE, uid=m.from_user.id, timeout=180)
+    if answer.startswith("⚠️"):
+        hist.pop()                              # не засоряем историю неудачным запросом
+        await m.answer(answer)
+        return
+    hist.append({"role": "assistant", "content": answer})
+    await send_code_answer(m, answer)
+
+
+def _ai_chat_allowed(uid: int) -> bool:
+    return AI_CHAT_FOR_ALL or uid in owners.values() or uid in ADMIN_IDS
+
+
+@dp.message(Command("code"), F.chat.type == "private")
+async def on_code(m: Message, command: CommandObject) -> None:
+    if not _ai_chat_allowed(m.from_user.id):
+        await m.answer("Чат с ИИ доступен только тем, кто подключил бота "
+                       "в «Автоматизации чатов».")
+        return
+    arg = (command.args or "").strip()
+    if arg:                                     # /code вопрос — разовый запрос
+        await code_answer(m, arg)
+    elif m.chat.id in code_mode:
+        code_mode.discard(m.chat.id)
+        await m.answer("💬 Режим кода выключен — снова обычный чат. /code — включить.")
+    else:
+        code_mode.add(m.chat.id)
+        await m.answer("👨‍💻 Режим кода включён: пиши задачу или присылай код — отвечу блоками "
+                       "кода (тап по блоку — копировать).\n/code — выключить, /new — очистить историю.")
+
+
 @dp.message(Command("new"), F.chat.type == "private")
 async def on_new(m: Message) -> None:
     chat_history.pop(m.chat.id, None)
+    code_history.pop(m.chat.id, None)
     await m.answer("🧹 Начали заново. О чём поговорим?")
 
 
@@ -3503,6 +3640,10 @@ async def on_private_text(m: Message) -> None:
             and m.from_user.id not in ADMIN_IDS):
         await m.answer("Чат с ИИ доступен только тем, кто подключил бота "
                        "в «Автоматизации чатов».")
+        return
+
+    if m.chat.id in code_mode:
+        await code_answer(m, m.text)
         return
 
     hist = chat_history[m.chat.id]
