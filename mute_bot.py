@@ -539,12 +539,19 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None) -> s
                 timeout=aiohttp.ClientTimeout(total=90),
             ) as r:
                 data = await r.json(content_type=None)
+        # Gemini при ошибках отдаёт список [{"error": {...}}]
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        if not isinstance(data, dict) or "choices" not in data:
+            err = data.get("error") if isinstance(data, dict) else data
+            if isinstance(err, dict):
+                err = err.get("message") or err
+            return f"⚠️ Ошибка ИИ: {err}"
         answer = (data["choices"][0]["message"]["content"] or "").strip() or "…"
         record_usage(uid, data, system, messages, answer)
         return answer
     except Exception as e:
-        err = data.get("error") if isinstance(data, dict) and data.get("error") else e
-        return f"⚠️ Ошибка ИИ: {err}"
+        return f"⚠️ Ошибка ИИ: {e}"
 
 
 async def ai_reply(m: Message) -> None:
