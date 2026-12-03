@@ -22,6 +22,8 @@
   .видео промпт   — сгенерировать видео ИИ (только главные админы; сервис
                     выбирается инлайн-кнопками)
   .озвучь [текст] — озвучить текст (или сообщение, на которое ответил) голосовым
+  .код задача     — ИИ напишет код и пришлёт его файлом прямо в чат; ответом на
+                    сообщение с кодом — изменит этот код по задаче
   .объясни        — ИИ объяснит смысл/сленг сообщения (ответом на него);
                     ответ приходит в чат с ботом, собеседник не видит
   .исправь        — ИИ исправит ошибки в твоём последнем сообщении
@@ -89,6 +91,7 @@ EDIT_CMDS = {".фото", ".edit", ".правка"}
 TTS_CMDS = {".озвучь", ".say", ".tts"}
 EXPLAIN_CMDS = {".объясни", ".обьясни", ".обясни", ".explain"}   # с ъ, с ь и без
 FIX_CMDS = {".исправь", ".fix"}
+CODE_CMDS = {".код", ".code"}
 
 MUTE_TEXT = "🔇 Пользователь замучен"
 UNMUTE_TEXT = "🔊 Пользователь размучен"
@@ -245,7 +248,16 @@ AI_SYSTEM_CODE = (
     "давай полный рабочий вариант. Вне блоков кода допустимы только **жирный** и `инлайн-код`: "
     "без заголовков #, таблиц и прочей Markdown-разметки. После кода коротко поясни, что он делает "
     "и как запустить, если это неочевидно. Если нужно исправить чужой код — покажи исправленную "
-    "версию и перечисли, что поменял."
+    "версию и перечисли, что поменял. Если пишешь целый файл, первой строкой кода добавь комментарий "
+    "с именем файла, например `# file: main.py` или `// file: app.js`."
+)
+
+AI_SYSTEM_CODE_FILE = (
+    "Ты генератор кода. По задаче верни ТОЛЬКО готовый, полный и рабочий код в блоке "
+    "```язык ... ``` — без пояснений, приветствий и текста до или после блока. Если нужно "
+    "несколько файлов — отдельный блок на каждый. Первой строкой каждого блока ставь "
+    "комментарий с именем файла, например `# file: main.py` или `// file: app.js`. "
+    "Если пользователь приложил исходный код — измени его по задаче и верни файл целиком."
 )
 
 AI_SYSTEM_EXPLAIN = (
@@ -288,6 +300,7 @@ HELP_TEXT = (
     ".ии — ИИ ответит по переписке\n"
     ".ии указание — ответ по указанию\n"
     ".ии ответом на сообщение — ответ на него\n"
+    ".код задача — ИИ напишет код и пришлёт файлом в чат\n"
     ".афк [текст] — автоответчик, .афк ии [контекст] — ИИ отвечает за тебя\n"
     ".текст ответом на голосовое/кружок — расшифровка в чат с ботом\n"
     ".flip — подбросить монетку\n"
@@ -337,6 +350,8 @@ START_TEXT = (
     ".фото промпт — отредактирует фото (ответом на фото или в подписи к твоему фото)\n"
     ".озвучь [текст] — озвучит текст или сообщение, на которое ответил\n"
     ".объясни ответом на сообщение — смысл, сленг и подтекст (видишь только ты)\n"
+    ".код задача — ИИ напишет код и отправит его файлом в чат "
+    "(ответом на сообщение с кодом — изменит его)\n"
     ".исправь — исправит ошибки в твоём последнем сообщении "
     "(или в том, на которое ответил)\n"
     "🗑 Если собеседник удалит или изменит сообщение — я пришлю тебе сюда оригинал\n\n"
@@ -344,6 +359,7 @@ START_TEXT = (
     "💬 Чат с ИИ\n"
     "Просто напиши мне любое сообщение здесь — я отвечу.\n"
     "👨‍💻 /code — режим программиста (код в блоках с копированием), /code вопрос — разовый запрос\n"
+    "📎 /codefile — как присылать код: файлом, в чате или авто\n"
     "🖼 Пришли мне фото с подписью — отредактирую его по описанию\n"
     "/new — начать разговор заново"
 )
@@ -1441,6 +1457,50 @@ async def tts_cmd(m: Message) -> None:
         asyncio.create_task(delete_later(conn_id, mid, 6))
 
 
+# --- .код ---
+async def code_cmd(m: Message) -> None:
+    """.код задача — ИИ пишет код, в чат уходит только файл (без пояснений)."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    arg = cmd_arg(m)
+    r = m.reply_to_message
+    ctx = (r.text or r.caption or "").strip() if r else ""
+    if not arg and not ctx:
+        await temp_notice(m, "⚠️ Напиши .код задача (или ответь на сообщение с кодом)")
+        return
+    prompt = (f"{arg}\n\nИсходный код/текст, на который я ответил:\n{ctx[:6000]}"
+              if arg and ctx else (arg or ctx))
+    msg_id = await replace_text(m, "💻 Пишу код...")
+    try:
+        await bot.send_chat_action(chat_id, ChatAction.TYPING, business_connection_id=conn_id)
+    except Exception:
+        pass
+    owner_id = await get_owner_id(conn_id)
+    answer = await ask_ai([{"role": "user", "content": prompt[:8000]}], AI_SYSTEM_CODE_FILE,
+                          uid=owner_id, timeout=180)
+    if answer.startswith("⚠️"):
+        mid = await set_text(conn_id, chat_id, msg_id, answer[:200])
+        asyncio.create_task(delete_later(conn_id, mid, 6))
+        return
+    blocks = [(mt.group(1), mt.group(2)) for mt in _FENCE_RE.finditer(answer)
+              if mt.group(2).strip()]
+    try:
+        if blocks:
+            for idx, (lang, code) in enumerate(blocks, 1):
+                code = code.strip("\n") + "\n"
+                await bot.send_document(
+                    chat_id, BufferedInputFile(code.encode("utf-8"),
+                                               filename=code_filename(lang, code, idx)),
+                    business_connection_id=conn_id)
+        else:                                   # ИИ ответил без кода — шлём как текст
+            for part in split_text(answer):
+                await bot.send_message(chat_id, part, business_connection_id=conn_id)
+        await delete_msg(conn_id, msg_id, chat_id)
+    except Exception as e:
+        print("Ошибка .код:", e)
+        mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось отправить код: {e}"[:200])
+        asyncio.create_task(delete_later(conn_id, mid, 6))
+
+
 # --- .объясни ---
 async def explain_cmd(m: Message) -> None:
     """Объяснение уходит владельцу в чат с ботом — собеседник ничего не увидит."""
@@ -1631,6 +1691,8 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(explain_cmd(m))
         elif first in FIX_CMDS:
             asyncio.create_task(fix_cmd(m))
+        elif first in CODE_CMDS:
+            asyncio.create_task(code_cmd(m))
         return
 
     # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
@@ -1751,6 +1813,7 @@ FEATURES = {
     "tts": "🔊 .озвучь",
     "explain": "🧠 .объясни",
     "fix": "✏️ .исправь",
+    "code": "💻 .код",
     "afk": "🌙 .афк",
     "saved": "🗑 Удалённые",
 }
@@ -2515,7 +2578,8 @@ def cmd_feature(cmd: str) -> str | None:
         return "rates"
     first = cmd.split(maxsplit=1)[0] if cmd else ""
     for names, feat in ((DRAW_CMDS, "draw"), (EDIT_CMDS, "draw"), (TTS_CMDS, "tts"),
-                        (EXPLAIN_CMDS, "explain"), (FIX_CMDS, "fix")):
+                        (EXPLAIN_CMDS, "explain"), (FIX_CMDS, "fix"),
+                        (CODE_CMDS, "code")):
         if first in names:
             return feat
     if cmd in AFK_CMDS or cmd.startswith(".афк ") or cmd.startswith(".afk "):
@@ -3584,12 +3648,79 @@ def render_code_reply(text: str, limit: int = 3500) -> list[str]:
     return msgs or ["…"]
 
 
-async def send_code_answer(m: Message, answer: str) -> None:
-    for part in render_code_reply(answer):
+CODE_FILE_LINES = int(os.getenv("CODE_FILE_LINES", "15"))   # режим «авто»: блок от стольких строк уходит файлом
+code_file_mode: dict[int, str] = {}                          # чат -> "auto" | "always" | "off"
+CODE_FILE_MODES = {
+    "auto": f"📎 авто — код от {CODE_FILE_LINES} строк файлом, короткий в чате",
+    "always": "📎 всегда файлом",
+    "off": "💬 только в чате, без файлов",
+}
+_EXT = {
+    "python": "py", "py": "py", "javascript": "js", "js": "js", "node": "js", "typescript": "ts",
+    "ts": "ts", "tsx": "tsx", "jsx": "jsx", "html": "html", "css": "css", "json": "json",
+    "bash": "sh", "sh": "sh", "shell": "sh", "zsh": "sh", "c": "c", "cpp": "cpp", "c++": "cpp",
+    "c#": "cs", "csharp": "cs", "cs": "cs", "java": "java", "kotlin": "kt", "go": "go",
+    "rust": "rs", "php": "php", "ruby": "rb", "sql": "sql", "yaml": "yml", "yml": "yml",
+    "xml": "xml", "markdown": "md", "md": "md", "lua": "lua", "swift": "swift", "dart": "dart",
+    "toml": "toml", "ini": "ini", "powershell": "ps1", "bat": "bat", "r": "r",
+}
+_FNAME_RE = re.compile(
+    r"^\s*(?:#|//|--|;|/\*|<!--)\s*(?:file(?:name)?|файл)\s*[:=]\s*([\w./-]+\.\w+)", re.I)
+
+
+def code_filename(lang: str, code: str, idx: int) -> str:
+    """Имя файла: из строки «# file: main.py» в начале кода, иначе code_N.расширение."""
+    first = code.lstrip("\n").split("\n", 1)[0]
+    mt = _FNAME_RE.match(first)
+    if mt:
+        name = re.sub(r"[^\w.-]", "_", mt.group(1).replace("\\", "/").split("/")[-1])
+        if name.strip("._"):
+            return name[:80]
+    return f"code_{idx}.{_EXT.get(lang.lower(), 'txt')}"
+
+
+async def _send_html_parts(m: Message, text: str) -> None:
+    for part in render_code_reply(text):
         try:
             await m.answer(part, parse_mode="HTML")
         except TelegramBadRequest:             # вдруг разметка сломалась — шлём простым текстом
             await m.answer(html_unescape(re.sub(r"<[^>]+>", "", part)), parse_mode=None)
+
+
+async def _send_code_file(m: Message, lang: str, code: str, idx: int) -> bool:
+    code = code.strip("\n") + "\n"
+    name = code_filename(lang, code, idx)
+    try:
+        await m.answer_document(BufferedInputFile(code.encode("utf-8"), filename=name),
+                                caption=f"📄 {name} · {code.count(chr(10))} строк")
+        return True
+    except Exception as e:
+        print("Не удалось отправить файл с кодом:", e)
+        return False
+
+
+async def send_code_answer(m: Message, answer: str) -> None:
+    """Текст — сообщениями, большие блоки кода — файлами (по режиму /codefile)."""
+    mode = code_file_mode.get(m.chat.id, "auto")
+    buf, pos, idx = "", 0, 0
+    for mt in _FENCE_RE.finditer(answer):
+        buf += answer[pos:mt.start()]
+        pos = mt.end()
+        lang, code = mt.group(1), mt.group(2)
+        if not code.strip():
+            continue
+        lines = len(code.strip("\n").split("\n"))
+        if mode == "always" or (mode == "auto" and lines >= CODE_FILE_LINES):
+            if buf.strip():
+                await _send_html_parts(m, buf)
+            buf = ""
+            idx += 1
+            if await _send_code_file(m, lang, code, idx):
+                continue
+        buf += f"```{lang}\n{code.strip(chr(10))}\n```\n"   # короткий блок или файл не ушёл
+    buf += answer[pos:]
+    if buf.strip():
+        await _send_html_parts(m, buf)
 
 
 async def code_answer(m: Message, prompt: str) -> None:
@@ -3625,6 +3756,15 @@ async def on_code(m: Message, command: CommandObject) -> None:
         code_mode.add(m.chat.id)
         await m.answer("👨‍💻 Режим кода включён: пиши задачу или присылай код — отвечу блоками "
                        "кода (тап по блоку — копировать).\n/code — выключить, /new — очистить историю.")
+
+
+@dp.message(Command("codefile"), F.chat.type == "private")
+async def on_codefile(m: Message) -> None:
+    order = list(CODE_FILE_MODES)
+    cur = code_file_mode.get(m.chat.id, "auto")
+    new = order[(order.index(cur) + 1) % len(order)]
+    code_file_mode[m.chat.id] = new
+    await m.answer(f"Код теперь: {CODE_FILE_MODES[new]}\n/codefile — переключить режим.")
 
 
 @dp.message(Command("new"), F.chat.type == "private")
