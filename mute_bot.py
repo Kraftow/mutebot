@@ -358,7 +358,8 @@ START_TEXT = (
     ".хелп — список команд\n\n"
     "💬 Чат с ИИ\n"
     "Просто напиши мне любое сообщение здесь — я отвечу.\n"
-    "👨‍💻 /code — режим программиста (код в блоках с копированием), /code вопрос — разовый запрос\n"
+    "👨‍💻 Кнопка «Режим кода» внизу (или /code) — режим программиста: код в блоках с копированием "
+    "или файлом; /code вопрос — разовый запрос\n"
     "📎 /codefile — как присылать код: файлом, в чате или авто\n"
     "🖼 Пришли мне фото с подписью — отредактирую его по описанию\n"
     "/new — начать разговор заново"
@@ -2528,7 +2529,7 @@ async def grant_admin(uid: int) -> str | None:
     try:
         await bot.send_message(
             uid, "🛡 Тебе выдан доступ к админ-панели. Главный админ настроит твои права.\n"
-                 "Открыть: кнопка внизу или /admin", reply_markup=admin_reply_kb())
+                 "Открыть: кнопка внизу или /admin", reply_markup=main_kb(uid))
         return None
     except Exception:
         return "Выдано, но уведомить не удалось (человек не запускал бота)"
@@ -2784,11 +2785,65 @@ def btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
 
 
-def admin_reply_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=ADMIN_BTN)]],
-        resize_keyboard=True, is_persistent=True,
-    )
+CODE_BTN_ON = "👨‍💻 Режим кода"
+CODE_BTN_OFF = "💬 Выйти из режима кода"
+CODE_FILE_BTN = "📎 Код: "                       # + авто / файлом / в чате
+_FILE_BTN_LABEL = {"auto": "авто", "always": "файлом", "off": "в чате"}
+kb_shown: set[int] = set()                       # кому уже показывали нижнюю клавиатуру (в памяти)
+
+
+def main_kb(uid: int) -> ReplyKeyboardMarkup:
+    """Нижняя клавиатура в чате с ботом: режим кода — всем, «Админ-панель» — админам.
+    В личном чате id чата равен id пользователя."""
+    on = uid in code_mode
+    first = [KeyboardButton(text=CODE_BTN_OFF if on else CODE_BTN_ON)]
+    if on:
+        first.append(KeyboardButton(
+            text=CODE_FILE_BTN + _FILE_BTN_LABEL[code_file_mode.get(uid, "auto")]))
+    rows = [first]
+    if is_panel_admin(uid):
+        rows.append([KeyboardButton(text=ADMIN_BTN)])
+    kb_shown.add(uid)
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
+
+
+async def set_code_mode(m: Message, on: bool) -> None:
+    uid = m.from_user.id
+    if on:
+        code_mode.add(m.chat.id)
+        text = ("👨‍💻 Режим кода включён: пиши задачу или присылай код — отвечу блоками кода "
+                "(тап по блоку — копировать), большие куски придут файлом.\n"
+                "Кнопка «📎 Код» внизу меняет способ отправки, /new — очистить историю.")
+    else:
+        code_mode.discard(m.chat.id)
+        text = "💬 Режим кода выключен — снова обычный чат."
+    await m.answer(text, reply_markup=main_kb(uid))
+
+
+async def cycle_code_file_mode(m: Message) -> None:
+    order = list(CODE_FILE_MODES)
+    cur = code_file_mode.get(m.chat.id, "auto")
+    new = order[(order.index(cur) + 1) % len(order)]
+    code_file_mode[m.chat.id] = new
+    await m.answer(f"Код теперь: {CODE_FILE_MODES[new]}", reply_markup=main_kb(m.from_user.id))
+
+
+# Кнопки регистрируем раньше обработчиков админ-панели, чтобы они работали
+# и когда админ в режиме ввода (нажатие кнопки отменяет ожидание ввода).
+@dp.message(F.chat.type == "private", F.text.in_({CODE_BTN_ON, CODE_BTN_OFF}))
+async def on_code_button(m: Message) -> None:
+    admin_wait.pop(m.from_user.id, None)
+    if not _ai_chat_allowed(m.from_user.id):
+        await m.answer("Чат с ИИ доступен только тем, кто подключил бота "
+                       "в «Автоматизации чатов».")
+        return
+    await set_code_mode(m, m.text == CODE_BTN_ON)
+
+
+@dp.message(F.chat.type == "private", F.text.startswith(CODE_FILE_BTN))
+async def on_code_file_button(m: Message) -> None:
+    admin_wait.pop(m.from_user.id, None)
+    await cycle_code_file_mode(m)
 
 
 def cancel_kb() -> InlineKeyboardMarkup:
@@ -3102,7 +3157,7 @@ async def run_broadcast(admin_id: int, ids: list[int], text: str) -> None:
 async def on_start_admin(m: Message) -> None:
     admin_wait.pop(m.from_user.id, None)
     await m.answer(START_TEXT + "\n\n🛠 Ты администратор: кнопка «Админ-панель» внизу или /admin",
-                   reply_markup=admin_reply_kb())
+                   reply_markup=main_kb(m.from_user.id))
 
 
 @dp.message(Command("admin"), F.chat.type == "private", _is_panel_admin)
@@ -3111,7 +3166,8 @@ async def on_admin(m: Message) -> None:
     admin_wait.pop(m.from_user.id, None)
     admin_pending.pop(m.from_user.id, None)
     if m.text.startswith("/"):       # заодно возвращаем кнопку под полем ввода
-        await m.answer("Кнопка «🛠 Админ-панель» добавлена внизу", reply_markup=admin_reply_kb())
+        await m.answer("Кнопка «🛠 Админ-панель» добавлена внизу",
+                       reply_markup=main_kb(m.from_user.id))
     text, kb = menu_view(m.from_user.id)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -3543,7 +3599,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             admin_pending.pop(int(arg), None)
             try:
                 await bot.send_message(int(arg), "🛡 Доступ к админ-панели отозван.",
-                                       reply_markup=ReplyKeyboardRemove())
+                                       reply_markup=main_kb(int(arg)))
             except Exception:
                 pass
         notice = "Админка снята"
@@ -3574,7 +3630,7 @@ async def new_user_middleware(handler, event: Message, data: dict):
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def on_start(m: Message) -> None:
-    await m.answer(START_TEXT)
+    await m.answer(START_TEXT, reply_markup=main_kb(m.from_user.id))
 
 
 @dp.message(Command("id"), F.chat.type == "private")
@@ -3749,29 +3805,20 @@ async def on_code(m: Message, command: CommandObject) -> None:
     arg = (command.args or "").strip()
     if arg:                                     # /code вопрос — разовый запрос
         await code_answer(m, arg)
-    elif m.chat.id in code_mode:
-        code_mode.discard(m.chat.id)
-        await m.answer("💬 Режим кода выключен — снова обычный чат. /code — включить.")
     else:
-        code_mode.add(m.chat.id)
-        await m.answer("👨‍💻 Режим кода включён: пиши задачу или присылай код — отвечу блоками "
-                       "кода (тап по блоку — копировать).\n/code — выключить, /new — очистить историю.")
+        await set_code_mode(m, m.chat.id not in code_mode)
 
 
 @dp.message(Command("codefile"), F.chat.type == "private")
 async def on_codefile(m: Message) -> None:
-    order = list(CODE_FILE_MODES)
-    cur = code_file_mode.get(m.chat.id, "auto")
-    new = order[(order.index(cur) + 1) % len(order)]
-    code_file_mode[m.chat.id] = new
-    await m.answer(f"Код теперь: {CODE_FILE_MODES[new]}\n/codefile — переключить режим.")
+    await cycle_code_file_mode(m)
 
 
 @dp.message(Command("new"), F.chat.type == "private")
 async def on_new(m: Message) -> None:
     chat_history.pop(m.chat.id, None)
     code_history.pop(m.chat.id, None)
-    await m.answer("🧹 Начали заново. О чём поговорим?")
+    await m.answer("🧹 Начали заново. О чём поговорим?", reply_markup=main_kb(m.from_user.id))
 
 
 @dp.message(F.chat.type == "private", F.text)
@@ -3794,8 +3841,9 @@ async def on_private_text(m: Message) -> None:
         hist.append({"role": "assistant", "content": answer})
     else:
         hist.pop()   # не засоряем историю неудачным запросом
-    for part in split_text(answer):
-        await m.answer(part)
+    kb = main_kb(m.from_user.id) if m.from_user.id not in kb_shown else None   # кнопки — тем, кто их ещё не видел
+    for i, part in enumerate(split_text(answer)):
+        await m.answer(part, reply_markup=kb if i == 0 else None)
 
 
 @dp.message(F.chat.type == "private", F.photo)
