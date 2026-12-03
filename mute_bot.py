@@ -35,6 +35,8 @@
 
 Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts huggingface_hub)
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
+Необязательные запасные ИИ (выбираются в админ-панели → 🧠 ИИ-провайдер):
+  GEMINI_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY (+ *_MODEL при желании)
 """
 
 import asyncio
@@ -150,8 +152,10 @@ EDIT_COOLDOWN = int(os.getenv("EDIT_COOLDOWN", "20"))      # пауза межд
 #  • Hugging Face (Wan 2.2 / LTX-Video) — HF_TOKEN с правом «Inference Providers»
 #    (huggingface.co/settings/tokens), даётся небольшой бесплатный месячный лимит
 VIDEO_PL_URL = os.getenv("VIDEO_PL_URL", "https://gen.pollinations.ai/video/")
-VIDEO_PL_LTX = os.getenv("VIDEO_PL_LTX", "ltx-2")
-VIDEO_PL_SEED = os.getenv("VIDEO_PL_SEED", "seedance")
+# Список видео-моделей бот сам запрашивает у Pollinations (кнопки строятся по нему).
+# Можно задать вручную через запятую, например: VIDEO_PL_MODELS=ltx-2.3,wan
+VIDEO_PL_MODELS = [x.strip() for x in os.getenv("VIDEO_PL_MODELS", "").split(",") if x.strip()]
+VIDEO_PL_MAX_BTNS = int(os.getenv("VIDEO_PL_MAX_BTNS", "4"))   # сколько кнопок Pollinations показывать
 HF_TOKEN = os.getenv("HF_TOKEN")
 HF_VIDEO_PROVIDER = os.getenv("HF_VIDEO_PROVIDER", "fal-ai")
 # Варианты через запятую в виде провайдер|модель — бот пробует по очереди, пока не найдётся рабочий
@@ -175,6 +179,26 @@ TTS_MAX_CHARS = 1000
 AI_API_URL = os.getenv("AI_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 AI_API_KEY = os.getenv("AI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
+
+# Какие ИИ можно выбрать в админ-панели (все — в формате OpenAI). Показываются только те,
+# для которых задан ключ. "main" — твой текущий AI_API_URL/AI_API_KEY/AI_MODEL (по умолчанию Groq).
+AI_PROVIDERS: dict[str, dict] = {
+    "main": {"label": "⚡ " + os.getenv("AI_PROVIDER_LABEL", "Groq"), "env": "AI_API_KEY",
+             "url": AI_API_URL, "key": AI_API_KEY, "model": AI_MODEL},
+    "gemini": {"label": "✨ Google Gemini", "env": "GEMINI_API_KEY",
+               "url": os.getenv("GEMINI_API_URL",
+                                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+               "key": os.getenv("GEMINI_API_KEY"),
+               "model": os.getenv("GEMINI_MODEL", "gemini-flash-latest")},
+    "cerebras": {"label": "🧠 Cerebras", "env": "CEREBRAS_API_KEY",
+                 "url": "https://api.cerebras.ai/v1/chat/completions",
+                 "key": os.getenv("CEREBRAS_API_KEY"),
+                 "model": os.getenv("CEREBRAS_MODEL", "gpt-oss-120b")},
+    "openrouter": {"label": "🌐 OpenRouter", "env": "OPENROUTER_API_KEY",
+                   "url": "https://openrouter.ai/api/v1/chat/completions",
+                   "key": os.getenv("OPENROUTER_API_KEY"),
+                   "model": os.getenv("OPENROUTER_MODEL", "openrouter/free")},
+}
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
 # Расшифровка голосовых (.текст) — Whisper через тот же ключ Groq
@@ -499,18 +523,19 @@ async def start_spam(m: Message) -> None:
 
 # ---------- ИИ ----------
 async def ask_ai(messages: list[dict], system: str, uid: int | None = None) -> str:
-    if not AI_API_KEY:
+    cfg = current_ai()                       # выбранный в админ-панели ИИ
+    if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
     payload = {
-        "model": AI_MODEL,
+        "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, *messages],
     }
-    headers = {"Authorization": f"Bearer {AI_API_KEY}"}
+    headers = {"Authorization": f"Bearer {cfg['key']}"}
     data = None
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post(
-                AI_API_URL, json=payload, headers=headers,
+                cfg["url"], json=payload, headers=headers,
                 timeout=aiohttp.ClientTimeout(total=90),
             ) as r:
                 data = await r.json(content_type=None)
@@ -1093,19 +1118,48 @@ async def video_hf(prompt: str, model: str) -> bytes:
 
 
 VIDEO_PROVIDERS = {       # код кнопки -> (подпись, имя для логов, функция, модель)
-    "pl": ("🌸 Pollinations · LTX-2", "Pollinations LTX-2", video_pollinations, VIDEO_PL_LTX),
-    "ps": ("🌸 Pollinations · Seedance", "Pollinations Seedance", video_pollinations, VIDEO_PL_SEED),
     "hw": ("🤗 Hugging Face · Wan 2.2", "HF Wan 2.2", video_hf, HF_VIDEO_WAN),
     "hl": ("🤗 Hugging Face · Wan 2.2 Lite", "HF Wan 2.2 Lite", video_hf, HF_VIDEO_LITE),
 }
 video_pending: dict[str, dict] = {}
 VIDEO_CHOICE_TTL = 60
 video_sem = asyncio.Semaphore(2)       # не больше 2 генераций одновременно (берегём лимиты)
+_pl_models_cache: dict = {"t": 0.0, "names": []}
+PL_PREFER = ("ltx", "nova", "wan", "seedance", "veo")     # какие модели показывать первыми
+PL_SKIP = ("edit", "retake", "upscal", "extend")          # служебные, не для текста в видео
+
+
+async def pl_models_list() -> list[str]:
+    """Актуальные видео-модели Pollinations (кэш 10 минут)."""
+    if VIDEO_PL_MODELS:
+        return VIDEO_PL_MODELS
+    if time.time() - _pl_models_cache["t"] < 600 and _pl_models_cache["names"]:
+        return _pl_models_cache["names"]
+    names: list[str] = []
+    try:
+        headers = {"Authorization": f"Bearer {IMG_API_KEY}"} if IMG_API_KEY else {}
+        async with aiohttp.ClientSession() as s_:
+            async with s_.get(VIDEO_PL_URL + "models", headers=headers,
+                              timeout=aiohttp.ClientTimeout(total=15)) as r:
+                data = await r.json(content_type=None)
+        if isinstance(data, dict):
+            data = data.get("models") or data.get("data") or list(data.values())
+        for x in data if isinstance(data, list) else []:
+            n = x.get("name") or x.get("id") if isinstance(x, dict) else x
+            if isinstance(n, str) and n and not any(k in n.lower() for k in PL_SKIP):
+                names.append(n)
+    except Exception as e:
+        print("Не удалось получить список видео-моделей Pollinations:", e)
+    if names:
+        names.sort(key=lambda n: next((i for i, k in enumerate(PL_PREFER) if k in n.lower()),
+                                      len(PL_PREFER)))
+        _pl_models_cache.update(t=time.time(), names=names)
+    return names or ["ltx-2", "seedance"]       # запасной вариант, если список не получили
 
 
 async def run_video(conn_id: str, chat_id: int, msg_id: int, prompt: str,
-                    owner_id: int, provider: str) -> None:
-    label, name, func, model = VIDEO_PROVIDERS[provider]
+                    owner_id: int, spec: tuple) -> None:
+    label, name, func, model = spec
     msg_id = await set_text(conn_id, chat_id, msg_id,
                             "🎬 Генерирую видео... это может занять 1–3 минуты")
     async with video_sem:
@@ -1144,13 +1198,17 @@ async def video_cmd(m: Message) -> None:
         await temp_notice(m, "⚠️ Напиши: .видео описание видео")
         return
     token = f"{random.getrandbits(32):08x}"
-    rows = [[InlineKeyboardButton(text=v[0], callback_data=f"vid:{token}:{k}")]
-            for k, v in VIDEO_PROVIDERS.items()]
+    pl_models = (await pl_models_list())[:VIDEO_PL_MAX_BTNS]
+    rows = [[InlineKeyboardButton(text=f"🌸 Pollinations · {n}"[:60],
+                                  callback_data=f"vid:{token}:p{i}")]
+            for i, n in enumerate(pl_models)]
+    rows += [[InlineKeyboardButton(text=v[0], callback_data=f"vid:{token}:{k}")]
+             for k, v in VIDEO_PROVIDERS.items()]
     rows.append([InlineKeyboardButton(text="✖️ Отмена", callback_data=f"vid:{token}:x")])
     msg_id = await replace_text(m, "🎬 Чем генерировать видео?",
                                 InlineKeyboardMarkup(inline_keyboard=rows))
     video_pending[token] = {"conn_id": conn_id, "chat_id": chat_id, "msg_id": msg_id,
-                            "prompt": prompt, "owner_id": owner_id}
+                            "prompt": prompt, "owner_id": owner_id, "pl": pl_models}
     asyncio.create_task(video_expire(token))
 
 
@@ -1171,13 +1229,19 @@ async def on_video_choice(cq: CallbackQuery) -> None:
     if cq.from_user.id != p["owner_id"]:
         await cq.answer("Выбирать может только владелец чата", show_alert=True)
         return
+    spec = None
+    if choice in VIDEO_PROVIDERS:
+        spec = VIDEO_PROVIDERS[choice]
+    elif choice[:1] == "p" and choice[1:].isdigit() and int(choice[1:]) < len(p["pl"]):
+        name = p["pl"][int(choice[1:])]
+        spec = (f"🌸 Pollinations · {name}", f"Pollinations {name}", video_pollinations, name)
     video_pending.pop(token, None)
     await cq.answer()
-    if choice == "x" or choice not in VIDEO_PROVIDERS:
+    if spec is None:                         # отмена или неизвестная кнопка
         await delete_msg(p["conn_id"], p["msg_id"], p["chat_id"])
         return
     asyncio.create_task(run_video(p["conn_id"], p["chat_id"], p["msg_id"], p["prompt"],
-                                  p["owner_id"], choice))
+                                  p["owner_id"], spec))
 
 
 # --- .фото: редактирование фото по промпту (бесплатно, Cloudflare FLUX.2 klein) ---
@@ -1679,6 +1743,25 @@ users_info: dict[str, dict] = _read_json(INFO_FILE, {})
 sub_admins: dict[str, list[str]] = _read_json(ADMINS_FILE, {})   # админы, выданные через панель
 ex_admins: set[int] = set(_read_json("ex_admins.json", []))   # когда-либо бывшие админы (выданные)
 
+AI_CHOICE_FILE = "ai_provider.json"
+ai_choice: dict = _read_json(AI_CHOICE_FILE, {})     # {"id": "gemini"} — общий ИИ для всего бота
+
+
+def current_ai_id() -> str:
+    pid = ai_choice.get("id", "main")
+    cfg = AI_PROVIDERS.get(pid)
+    return pid if cfg and cfg["key"] else "main"      # ключ пропал — возвращаемся на основной
+
+
+def current_ai() -> dict:
+    return AI_PROVIDERS[current_ai_id()]
+
+
+def set_ai_choice(pid: str) -> None:
+    ai_choice["id"] = pid
+    _write_json(AI_CHOICE_FILE, ai_choice)
+    schedule_usage_backup()                           # копия в Telegram, переживёт перезапуск Render
+
 
 def is_any_admin(uid: int) -> bool:
     """Главный, выданный или бывший админ."""
@@ -1770,7 +1853,7 @@ async def backup_usage() -> None:
     chat = _backup_chat()
     if chat is None:
         return
-    state = {"ai_usage": ai_usage,
+    state = {"ai_usage": ai_usage, "ai_choice": ai_choice,
              "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
     raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
     doc = BufferedInputFile(raw, "bot_state.json")
@@ -1817,6 +1900,10 @@ async def restore_usage() -> None:
             ai_usage.update(data["ai_usage"])
             _write_json(AI_USAGE_FILE, ai_usage)
             print("Учёт токенов восстановлен из Telegram")
+        if not ai_choice and isinstance(data.get("ai_choice"), dict):
+            ai_choice.update(data["ai_choice"])
+            _write_json(AI_CHOICE_FILE, ai_choice)
+            print("Выбор ИИ восстановлен из Telegram:", ai_choice.get("id"))
         if not msg_cache:
             for conn, chat_id, mid, v in data.get("msg_cache", []):
                 msg_cache[(conn, chat_id, mid)] = v
@@ -2630,6 +2717,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
     ]
     if is_main(uid):
+        items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
         items.append((None, "🛡 Админы", "adm:ads"))
     vis = [btn(t, d) for perm, t, d in items if perm is None or has_perm(uid, perm)]
     if not vis:
@@ -2638,6 +2726,23 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         text += "\nВыбери раздел:"
     rows = [vis[i:i + 2] for i in range(0, len(vis), 2)]
     rows.append([btn("✖️ Закрыть", "adm:close")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def aip_view() -> tuple[str, InlineKeyboardMarkup]:
+    cur_id = current_ai_id()
+    cur = AI_PROVIDERS[cur_id]
+    text = (f"🧠 <b>ИИ для бота</b>\n\nСейчас: <b>{html_escape(cur['label'])}</b>\n"
+            f"Модель: <code>{html_escape(cur['model'])}</code>\n\n"
+            "Выбор действует на всё: .ии, .афк ии, .объясни, .исправь, чат с ботом "
+            "и улучшение промптов. Расшифровка голосовых всегда идёт через Groq.")
+    rows = [[btn(("✅ " if pid == cur_id else "") + cfg["label"], f"adm:aips:{pid}")]
+            for pid, cfg in AI_PROVIDERS.items() if cfg["key"]]
+    off = [f"{cfg['label']} (нужен {cfg['env']})" for cfg in AI_PROVIDERS.values() if not cfg["key"]]
+    if off:
+        text += "\n\n⚪ Не подключены:\n" + "\n".join(html_escape(x) for x in off)
+    rows.append([btn("🧪 Проверить текущий", "adm:aipt")])
+    rows.append([btn("⬅️ В меню", "adm:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3034,7 +3139,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         await edit_panel(cq, *view)
 
     # Проверка прав на раздел (права проверяются при каждом нажатии)
-    if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo"):
+    if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
+               "aip", "aips", "aipt"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -3272,6 +3378,23 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             await edit_panel(cq, f"📢 Рассылка запущена ({len(ids)} получателей). "
                                  "Пришлю отчёт, когда закончу.",
                              InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ В меню", "adm:menu")]]))
+
+    elif act == "aip":
+        await show(aip_view())
+
+    elif act == "aips":
+        cfg = AI_PROVIDERS.get(arg)
+        if not cfg or not cfg["key"]:
+            notice = "Для этого ИИ не задан ключ"
+        else:
+            set_ai_choice(arg)
+            notice = f"Выбрано: {cfg['label']}"
+        await show(aip_view())
+
+    elif act == "aipt":
+        ans = await ask_ai([{"role": "user", "content": "Ответь одним словом: ок"}],
+                           "Отвечай очень коротко.")
+        notice = ans[:180] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
 
     elif act == "ads":
         await show(await admins_view())
