@@ -16,6 +16,8 @@
                     («.афк ии на паре до 15:00»)
   .рисуй промпт   — нарисовать картинку по описанию (главные админы выбирают
                     сервис кнопками, остальные — сразу бесплатный Cloudflare)
+  .видео промпт   — сгенерировать видео ИИ (только главные админы; сервис
+                    выбирается инлайн-кнопками)
   .озвучь [текст] — озвучить текст (или сообщение, на которое ответил) голосовым
   .объясни        — ИИ объяснит смысл/сленг сообщения (ответом на него);
                     ответ приходит в чат с ботом, собеседник не видит
@@ -28,7 +30,7 @@
   /new   — начать разговор с ИИ заново
   любое сообщение — ответ ИИ
 
-Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts)
+Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts huggingface_hub)
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
 """
 
@@ -76,6 +78,7 @@ UNMUTE_CMDS = {".размут", ".unmute"}
 STOP_CMDS = {".стоп", ".stop"}
 HELP_CMDS = {".хелп", ".help", ".команды"}
 DRAW_CMDS = {".рисуй", ".draw", ".img"}
+VIDEO_CMDS = {".видео", ".video", ".vid"}
 TTS_CMDS = {".озвучь", ".say", ".tts"}
 EXPLAIN_CMDS = {".объясни", ".обьясни", ".обясни", ".explain"}   # с ъ, с ь и без
 FIX_CMDS = {".исправь", ".fix"}
@@ -129,6 +132,23 @@ CF_IMG_STEPS = max(1, min(int(os.getenv("CF_IMG_STEPS", "4")), 8))   # мень�
 IMG_MODEL = os.getenv("IMG_MODEL", "flux")
 IMG_SIZE = int(os.getenv("IMG_SIZE", "1024"))
 IMG_ENHANCE = os.getenv("IMG_ENHANCE", "1") == "1"   # ИИ переводит и улучшает промпт
+
+# .видео — генерация видео (ТОЛЬКО для главных админов из ADMIN_IDS).
+# Сервисы на выбор (кнопки). Все имеют бесплатный лимит, но нужны бесплатные ключи:
+#  • Pollinations (LTX-2 / Seedance) — тот же IMG_API_KEY с enter.pollinations.ai
+#  • Hugging Face (Wan 2.2 / LTX-Video) — HF_TOKEN с правом «Inference Providers»
+#    (huggingface.co/settings/tokens), даётся небольшой бесплатный месячный лимит
+VIDEO_PL_URL = os.getenv("VIDEO_PL_URL", "https://gen.pollinations.ai/video/")
+VIDEO_PL_LTX = os.getenv("VIDEO_PL_LTX", "ltx-2")
+VIDEO_PL_SEED = os.getenv("VIDEO_PL_SEED", "seedance")
+HF_TOKEN = os.getenv("HF_TOKEN")
+HF_VIDEO_PROVIDER = os.getenv("HF_VIDEO_PROVIDER", "fal-ai")
+HF_VIDEO_WAN = os.getenv("HF_VIDEO_WAN", "Wan-AI/Wan2.2-T2V-A14B")
+HF_VIDEO_LTX = os.getenv("HF_VIDEO_LTX", "Lightricks/LTX-Video")
+VIDEO_ASPECT = os.getenv("VIDEO_ASPECT", "16:9")             # 16:9 или 9:16
+VIDEO_DURATION = int(os.getenv("VIDEO_DURATION", "4"))       # сек, для Pollinations
+VIDEO_ENHANCE = os.getenv("VIDEO_ENHANCE", "1") == "1"       # ИИ улучшает промпт
+VIDEO_TIMEOUT = int(os.getenv("VIDEO_TIMEOUT", "300"))       # сколько ждать видео, сек
 
 # .озвучь — голоса Microsoft Edge TTS (pip install edge-tts)
 TTS_VOICE_RU = os.getenv("TTS_VOICE_RU", "ru-RU-SvetlanaNeural")
@@ -186,6 +206,12 @@ AI_SYSTEM_IMG = (
     "Не больше 60 слов. Выдай только промпт."
 )
 
+AI_SYSTEM_VIDEO = (
+    "Переведи описание видео на английский и превратись в хороший промпт для "
+    "генерации короткого видео: опиши сцену, движение камеры, свет и стиль, "
+    "но не меняй сюжет. Не больше 60 слов. Выдай только промпт."
+)
+
 HELP_TEXT = (
     "📋 Команды\n\n"
     ".мут — замутить собеседника\n"
@@ -203,6 +229,7 @@ HELP_TEXT = (
     ".кубик .дартс .боулинг .баскет .футбол .слоты — игры\n"
     ".type текст — эффект печатания\n"
     ".рисуй промпт — нарисовать картинку\n"
+    ".видео промпт — сгенерировать видео ИИ (только главные админы)\n"
     ".озвучь [текст] — озвучить текст голосовым\n"
     ".объясни ответом на сообщение — объяснение придёт в чат с ботом\n"
     ".исправь — исправить ошибки в твоём последнем сообщении\n"
@@ -238,6 +265,7 @@ START_TEXT = (
     "🛠 Полезное\n"
     ".курс — курсы валют и криптовалют\n"
     ".рисуй промпт — ИИ нарисует картинку по описанию\n"
+    ".видео промпт — ИИ сгенерирует видео (только главные админы)\n"
     ".озвучь [текст] — озвучит текст или сообщение, на которое ответил\n"
     ".объясни ответом на сообщение — смысл, сленг и подтекст (видишь только ты)\n"
     ".исправь — исправит ошибки в твоём последнем сообщении "
@@ -928,6 +956,145 @@ async def on_draw_choice(cq: CallbackQuery) -> None:
                                  p["owner_id"], "pl" if choice == "pl" else "cf"))
 
 
+# --- .видео (только главные админы) ---
+async def video_pollinations(prompt: str, model: str) -> bytes:
+    if not IMG_API_KEY:
+        raise RuntimeError("не задан IMG_API_KEY (бесплатный ключ на enter.pollinations.ai)")
+    params = (f"?model={quote(model)}&duration={VIDEO_DURATION}"
+              f"&aspectRatio={quote(VIDEO_ASPECT)}&seed={random.randint(1, 10**6)}")
+    headers = {"Authorization": f"Bearer {IMG_API_KEY}"}
+    async with aiohttp.ClientSession() as s:
+        async with s.get(VIDEO_PL_URL + quote(prompt[:700]) + params, headers=headers,
+                         timeout=aiohttp.ClientTimeout(total=VIDEO_TIMEOUT)) as r:
+            body = await r.read()
+            ctype = r.headers.get("Content-Type", "")
+            if r.status == 200 and len(body) > 5000 and ctype.startswith("video/"):
+                return body
+            print("Ошибка Pollinations (видео):", model, r.status, body[:200])
+            reason = f"HTTP {r.status}"
+            if r.status in (401, 403):
+                reason += " (неверный ключ или нет доступа к модели)"
+            elif r.status == 402:
+                reason += " (кредиты закончились)"
+            elif r.status == 429:
+                reason += " (слишком много запросов)"
+            raise RuntimeError(f"Pollinations: {reason}")
+
+
+def _hf_video_sync(prompt: str, model: str) -> bytes:
+    from huggingface_hub import InferenceClient     # pip install huggingface_hub
+    client = InferenceClient(provider=HF_VIDEO_PROVIDER, api_key=HF_TOKEN)
+    return client.text_to_video(prompt, model=model)
+
+
+async def video_hf(prompt: str, model: str) -> bytes:
+    if not HF_TOKEN:
+        raise RuntimeError("не задан HF_TOKEN (huggingface.co/settings/tokens)")
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_hf_video_sync, prompt, model),
+                                      timeout=VIDEO_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise RuntimeError("Hugging Face: слишком долго, попробуй позже")
+    except ImportError:
+        raise RuntimeError("не установлен huggingface_hub (pip install huggingface_hub)")
+    except Exception as e:
+        print("Ошибка Hugging Face (видео):", e)
+        low = str(e).lower()
+        if "402" in low or "credit" in low or "quota" in low or "payment" in low:
+            raise RuntimeError("Hugging Face: бесплатный лимит исчерпан")
+        if "401" in low or "403" in low or "token" in low:
+            raise RuntimeError("Hugging Face: неверный токен или нет права Inference Providers")
+        raise RuntimeError(f"Hugging Face: {str(e)[:120] or type(e).__name__}")
+
+
+VIDEO_PROVIDERS = {       # код кнопки -> (подпись, имя для логов, функция, модель)
+    "pl": ("🌸 Pollinations · LTX-2", "Pollinations LTX-2", video_pollinations, VIDEO_PL_LTX),
+    "ps": ("🌸 Pollinations · Seedance", "Pollinations Seedance", video_pollinations, VIDEO_PL_SEED),
+    "hw": ("🤗 Hugging Face · Wan 2.2", "HF Wan 2.2", video_hf, HF_VIDEO_WAN),
+    "hl": ("🤗 Hugging Face · LTX-Video", "HF LTX-Video", video_hf, HF_VIDEO_LTX),
+}
+video_pending: dict[str, dict] = {}
+VIDEO_CHOICE_TTL = 60
+video_sem = asyncio.Semaphore(2)       # не больше 2 генераций одновременно (берегём лимиты)
+
+
+async def run_video(conn_id: str, chat_id: int, msg_id: int, prompt: str,
+                    owner_id: int, provider: str) -> None:
+    label, name, func, model = VIDEO_PROVIDERS[provider]
+    msg_id = await set_text(conn_id, chat_id, msg_id,
+                            "🎬 Генерирую видео... это может занять 1–3 минуты")
+    async with video_sem:
+        try:
+            if VIDEO_ENHANCE:
+                better = await ask_ai([{"role": "user", "content": prompt[:500]}],
+                                      AI_SYSTEM_VIDEO, uid=owner_id)
+                if not better.startswith("⚠️"):
+                    prompt = better.strip().strip('"')
+            data = await func(prompt, model)
+            print("Видео сгенерировано:", name)
+            await delete_msg(conn_id, msg_id, chat_id)
+            await bot.send_video(chat_id, BufferedInputFile(data, "video.mp4"),
+                                 business_connection_id=conn_id, supports_streaming=True)
+        except Exception as e:
+            mid = await set_text(conn_id, chat_id, msg_id,
+                                 f"⚠️ Не удалось сгенерировать видео: {e}"[:300])
+            asyncio.create_task(delete_later(conn_id, mid, 10))
+
+
+async def video_expire(token: str) -> None:
+    await asyncio.sleep(VIDEO_CHOICE_TTL)
+    p = video_pending.pop(token, None)
+    if p:
+        await delete_msg(p["conn_id"], p["msg_id"], p["chat_id"])
+
+
+async def video_cmd(m: Message) -> None:
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    owner_id = await get_owner_id(conn_id)
+    if owner_id not in ADMIN_IDS:           # доступ только главным админам
+        await temp_notice(m, "⛔ Генерация видео доступна только главным админам")
+        return
+    prompt = cmd_arg(m) or source_text(m)
+    if not prompt:
+        await temp_notice(m, "⚠️ Напиши: .видео описание видео")
+        return
+    token = f"{random.getrandbits(32):08x}"
+    rows = [[InlineKeyboardButton(text=v[0], callback_data=f"vid:{token}:{k}")]
+            for k, v in VIDEO_PROVIDERS.items()]
+    rows.append([InlineKeyboardButton(text="✖️ Отмена", callback_data=f"vid:{token}:x")])
+    msg_id = await replace_text(m, "🎬 Чем генерировать видео?",
+                                InlineKeyboardMarkup(inline_keyboard=rows))
+    video_pending[token] = {"conn_id": conn_id, "chat_id": chat_id, "msg_id": msg_id,
+                            "prompt": prompt, "owner_id": owner_id}
+    asyncio.create_task(video_expire(token))
+
+
+@dp.callback_query(F.data.startswith("vid:"))
+async def on_video_choice(cq: CallbackQuery) -> None:
+    try:
+        _, token, choice = cq.data.split(":", 2)
+    except ValueError:
+        await cq.answer()
+        return
+    if cq.from_user.id not in ADMIN_IDS:     # кнопки видит и собеседник — жать могут только главные админы
+        await cq.answer("⛔ Только для главных админов", show_alert=True)
+        return
+    p = video_pending.get(token)
+    if not p:
+        await cq.answer("Время вышло, напиши команду ещё раз", show_alert=True)
+        return
+    if cq.from_user.id != p["owner_id"]:
+        await cq.answer("Выбирать может только владелец чата", show_alert=True)
+        return
+    video_pending.pop(token, None)
+    await cq.answer()
+    if choice == "x" or choice not in VIDEO_PROVIDERS:
+        await delete_msg(p["conn_id"], p["msg_id"], p["chat_id"])
+        return
+    asyncio.create_task(run_video(p["conn_id"], p["chat_id"], p["msg_id"], p["prompt"],
+                                  p["owner_id"], choice))
+
+
 # --- .озвучь ---
 def tts_voice(text: str) -> str:
     if any(c in text.lower() for c in "іїєґ"):
@@ -1154,6 +1321,8 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(rates_cmd(m))
         elif first in DRAW_CMDS:
             asyncio.create_task(draw_cmd(m))
+        elif first in VIDEO_CMDS:
+            asyncio.create_task(video_cmd(m))
         elif first in TTS_CMDS:
             asyncio.create_task(tts_cmd(m))
         elif first in EXPLAIN_CMDS:
