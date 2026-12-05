@@ -193,7 +193,7 @@ AI_PROVIDERS: dict[str, dict] = {
                "url": os.getenv("GEMINI_API_URL",
                                 "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
                "key": os.getenv("GEMINI_API_KEY"),
-               "model": os.getenv("GEMINI_MODEL", "gemini-flash-latest")},
+               "model": os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")},
     "cerebras": {"label": "🧠 Cerebras", "env": "CEREBRAS_API_KEY",
                  "url": "https://api.cerebras.ai/v1/chat/completions",
                  "key": os.getenv("CEREBRAS_API_KEY"),
@@ -564,8 +564,9 @@ async def start_spam(m: Message) -> None:
 
 
 # ---------- ИИ ----------
+GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "20"))   # сек на одну модель
 GEMINI_FALLBACKS = [x.strip() for x in os.getenv(
-    "GEMINI_FALLBACK_MODELS", "gemini-flash-lite-latest,gemini-2.5-flash,gemini-2.5-flash-lite"
+    "GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.5-flash,gemini-flash-latest"
 ).split(",") if x.strip()]
 
 
@@ -580,36 +581,39 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
     headers = {"x-goog-api-key": cfg["key"]}
     models = [cfg["model"]] + [m for m in GEMINI_FALLBACKS if m != cfg["model"]]
     last_err = "неизвестная ошибка"
+    per_try = min(timeout, GEMINI_TIMEOUT)
+    deadline = time.time() + max(timeout, 45)
     try:
         async with aiohttp.ClientSession() as s:
             for model in models:
-                for attempt in range(2):
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                if time.time() > deadline:
+                    break
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                try:
                     async with s.post(url, json=payload, headers=headers,
-                                      timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                                      timeout=aiohttp.ClientTimeout(total=per_try)) as r:
                         data = await r.json(content_type=None)
-                    if isinstance(data, list):
-                        data = data[0] if data else {}
-                    if isinstance(data, dict) and data.get("candidates"):
-                        parts = (data["candidates"][0].get("content") or {}).get("parts") or []
-                        text = "".join(p_.get("text", "") for p_ in parts).strip() or "…"
-                        total = (data.get("usageMetadata") or {}).get("totalTokenCount")
-                        record_usage(uid, {"usage": {"total_tokens": total}}, system, messages, text)
-                        if model != cfg["model"]:
-                            print("Gemini: ответила запасная модель", model)
-                        return text
-                    err = data.get("error") if isinstance(data, dict) else data
-                    code = err.get("code") if isinstance(err, dict) else None
-                    last_err = (err.get("message") if isinstance(err, dict) else str(err)) or last_err
-                    print("Ошибка Gemini:", model, code, last_err[:200])
-                    if code in (429, 500, 503, 504):
-                        if attempt == 0:
-                            await asyncio.sleep(1.5)     # одна быстрая повторная попытка
-                            continue
-                        break                            # дальше — следующая модель
-                    if code == 404:
-                        break                            # модели нет — пробуем другую
-                    return f"⚠️ Ошибка ИИ: {last_err}"
+                except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+                    last_err = f"{model}: нет ответа за {per_try} сек"
+                    print("Ошибка Gemini:", model, type(e).__name__)
+                    continue                             # сразу пробуем следующую модель
+                if isinstance(data, list):
+                    data = data[0] if data else {}
+                if isinstance(data, dict) and data.get("candidates"):
+                    parts = (data["candidates"][0].get("content") or {}).get("parts") or []
+                    text = "".join(p_.get("text", "") for p_ in parts).strip() or "…"
+                    total = (data.get("usageMetadata") or {}).get("totalTokenCount")
+                    record_usage(uid, {"usage": {"total_tokens": total}}, system, messages, text)
+                    if model != cfg["model"]:
+                        print("Gemini: ответила запасная модель", model)
+                    return text
+                err = data.get("error") if isinstance(data, dict) else data
+                code = err.get("code") if isinstance(err, dict) else None
+                last_err = (err.get("message") if isinstance(err, dict) else str(err)) or last_err
+                print("Ошибка Gemini:", model, code, last_err[:200])
+                if code in (404, 429, 500, 503, 504):
+                    continue                             # перегрузка или нет модели — следующая
+                return f"⚠️ Ошибка ИИ: {last_err}"
     except Exception as e:
         return f"⚠️ Ошибка ИИ: {e}"
     return f"⚠️ Ошибка ИИ: {last_err}"
@@ -3341,6 +3345,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     act = parts[1]
     arg = parts[2] if len(parts) > 2 else ""
     notice: str | None = None
+    answered = False
 
     async def show(view) -> None:
         await edit_panel(cq, *view)
@@ -3600,9 +3605,12 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         await show(aip_view())
 
     elif act == "aipt":
+        await cq.answer("Проверяю, до минуты…")
+        answered = True
         ans = await ask_ai([{"role": "user", "content": "Ответь одним словом: ок"}],
-                           "Отвечай очень коротко.")
-        notice = ans[:180] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
+                           "Отвечай очень коротко.", timeout=45)
+        res = ans[:300] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
+        await bot.send_message(admin_id, "🧪 " + res)
 
     elif act == "ads":
         await show(await admins_view())
@@ -3671,7 +3679,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                     print("Не удалось отправить файл:", path, e)
         notice = f"Отправлено файлов: {sent}"
 
-    await cq.answer(notice)
+    if not answered:
+        await cq.answer(notice)
 
 
 # ---------- Чат с самим ботом ----------
