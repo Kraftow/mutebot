@@ -564,6 +564,57 @@ async def start_spam(m: Message) -> None:
 
 
 # ---------- ИИ ----------
+GEMINI_FALLBACKS = [x.strip() for x in os.getenv(
+    "GEMINI_FALLBACK_MODELS", "gemini-flash-lite-latest,gemini-2.5-flash,gemini-2.5-flash-lite"
+).split(",") if x.strip()]
+
+
+async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | None,
+                     timeout: int) -> str:
+    """Родной API Gemini. При перегрузке (503/429) пробует повторить и запасные модели."""
+    payload = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "model" if x.get("role") == "assistant" else "user",
+                      "parts": [{"text": str(x.get("content", ""))}]} for x in messages],
+    }
+    headers = {"x-goog-api-key": cfg["key"]}
+    models = [cfg["model"]] + [m for m in GEMINI_FALLBACKS if m != cfg["model"]]
+    last_err = "неизвестная ошибка"
+    try:
+        async with aiohttp.ClientSession() as s:
+            for model in models:
+                for attempt in range(2):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    async with s.post(url, json=payload, headers=headers,
+                                      timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                        data = await r.json(content_type=None)
+                    if isinstance(data, list):
+                        data = data[0] if data else {}
+                    if isinstance(data, dict) and data.get("candidates"):
+                        parts = (data["candidates"][0].get("content") or {}).get("parts") or []
+                        text = "".join(p_.get("text", "") for p_ in parts).strip() or "…"
+                        total = (data.get("usageMetadata") or {}).get("totalTokenCount")
+                        record_usage(uid, {"usage": {"total_tokens": total}}, system, messages, text)
+                        if model != cfg["model"]:
+                            print("Gemini: ответила запасная модель", model)
+                        return text
+                    err = data.get("error") if isinstance(data, dict) else data
+                    code = err.get("code") if isinstance(err, dict) else None
+                    last_err = (err.get("message") if isinstance(err, dict) else str(err)) or last_err
+                    print("Ошибка Gemini:", model, code, last_err[:200])
+                    if code in (429, 500, 503, 504):
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)     # одна быстрая повторная попытка
+                            continue
+                        break                            # дальше — следующая модель
+                    if code == 404:
+                        break                            # модели нет — пробуем другую
+                    return f"⚠️ Ошибка ИИ: {last_err}"
+    except Exception as e:
+        return f"⚠️ Ошибка ИИ: {e}"
+    return f"⚠️ Ошибка ИИ: {last_err}"
+
+
 async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
                  timeout: int = 90) -> str:
     cfg = current_ai()                       # выбранный в админ-панели ИИ
@@ -573,12 +624,15 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
         "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, *messages],
     }
+    if current_ai_id() == "gemini":          # ключи AQ. работают только через родной API Gemini
+        return await ask_gemini(cfg, messages, system, uid, timeout)
     headers = {"Authorization": f"Bearer {cfg['key']}"}
+    url = cfg["url"]
     data = None
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post(
-                cfg["url"], json=payload, headers=headers,
+                url, json=payload, headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as r:
                 data = await r.json(content_type=None)
