@@ -633,15 +633,15 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
 
 
 async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
-                 timeout: int = 90) -> str:
-    cfg = current_ai()                       # выбранный в админ-панели ИИ
+                 timeout: int = 90, task: str | None = None) -> str:
+    pid, cfg = ai_for(task)                  # выбранный в админ-панели ИИ (для кода может быть свой)
     if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
     payload = {
         "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, *messages],
     }
-    if current_ai_id() == "gemini":          # ключи AQ. работают только через родной API Gemini
+    if pid == "gemini":                      # ключи AQ. работают только через родной API Gemini
         return await ask_gemini(cfg, messages, system, uid, timeout)
     headers = {"Authorization": f"Bearer {cfg['key']}"}
     url = cfg["url"]
@@ -1021,7 +1021,7 @@ async def img_cloudflare(prompt: str) -> bytes:
 
 async def img_pollinations(prompt: str) -> bytes:
     q = quote(prompt[:700])
-    params = (f"?width={IMG_SIZE}&height={IMG_SIZE}&nologo=true&model={IMG_MODEL}"
+    params = (f"?width={IMG_SIZE}&height={IMG_SIZE}&nologo=true&model={media_model('img_pl', IMG_MODEL)}"
               f"&seed={random.randint(1, 10**6)}")
     headers = {"Authorization": f"Bearer {IMG_API_KEY}"} if IMG_API_KEY else {}
     bases = [IMG_API_URL]
@@ -1057,8 +1057,9 @@ async def img_gemini(prompt: str) -> bytes:
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise RuntimeError("не задан GEMINI_API_KEY")
+    gm_model = media_model("img_gm", GEMINI_IMG_MODEL)
     url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_IMG_MODEL}:generateContent")
+           f"{gm_model}:generateContent")
     body = {"contents": [{"parts": [{"text": prompt[:2000]}]}],
             "generationConfig": {"responseModalities": ["IMAGE"]}}
     async with aiohttp.ClientSession() as s:
@@ -1083,7 +1084,7 @@ async def img_gemini(prompt: str) -> bytes:
     if status in (401, 403):
         raise RuntimeError("Gemini: ключ не принят или нет доступа к модели картинок")
     if status == 404:
-        raise RuntimeError(f"Gemini: модель {GEMINI_IMG_MODEL} недоступна")
+        raise RuntimeError(f"Gemini: модель {gm_model} недоступна")
     if isinstance(data, dict) and (data.get("promptFeedback") or {}).get("blockReason"):
         raise RuntimeError("Gemini: запрос отклонён фильтром безопасности")
     if cands and cands[0].get("finishReason") not in (None, "STOP"):
@@ -1457,7 +1458,7 @@ async def img_cloudflare_edit(photo: bytes, prompt: str) -> bytes:
     except Exception as e:
         raise RuntimeError(f"не удалось прочитать картинку ({type(e).__name__})")
     url = (f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
-           f"/ai/run/{CF_EDIT_MODEL}")
+           f"/ai/run/{media_model('edit', CF_EDIT_MODEL)}")
     form = aiohttp.FormData()                 # FLUX.2 принимает только multipart
     form.add_field("prompt", prompt[:2000])
     form.add_field("width", str(w))
@@ -1601,7 +1602,7 @@ async def code_cmd(m: Message) -> None:
         pass
     owner_id = await get_owner_id(conn_id)
     answer = await ask_ai([{"role": "user", "content": prompt[:8000]}], AI_SYSTEM_CODE_FILE,
-                          uid=owner_id, timeout=180)
+                          uid=owner_id, timeout=180, task="code")
     if answer.startswith("⚠️"):
         mid = await set_text(conn_id, chat_id, msg_id, answer[:200])
         asyncio.create_task(delete_later(conn_id, mid, 6))
@@ -1997,6 +1998,43 @@ def set_ai_choice(pid: str) -> None:
     ai_choice["id"] = pid
     _write_json(AI_CHOICE_FILE, ai_choice)
     schedule_usage_backup()                           # копия в Telegram, переживёт перезапуск Render
+
+
+def ai_for(task: str | None) -> tuple[str, dict]:
+    """(id провайдера, конфиг) для задачи. Для кода можно выбрать свою модель в разделе «💻 Код»."""
+    sel = (ai_choice.get("tasks") or {}).get(task or "")
+    if sel:
+        base = AI_PROVIDERS.get(sel.get("pid"))
+        if base and base["key"] and sel.get("model"):
+            cfg = dict(base)
+            cfg["model"] = sel["model"]
+            return sel["pid"], cfg
+    return current_ai_id(), current_ai()
+
+
+def set_ai_task(task: str, pid: str | None, model: str | None = None) -> None:
+    tasks = ai_choice.setdefault("tasks", {})
+    if pid and model:
+        tasks[task] = {"pid": pid, "model": model}
+    else:
+        tasks.pop(task, None)
+    _write_json(AI_CHOICE_FILE, ai_choice)
+    schedule_usage_backup()
+
+
+def media_model(key: str, default: str) -> str:
+    """Модель для картинок/правки фото: выбранная в панели или из переменных окружения."""
+    return (ai_choice.get("media") or {}).get(key) or default
+
+
+def set_media_model(key: str, model: str | None) -> None:
+    media = ai_choice.setdefault("media", {})
+    if model:
+        media[key] = model
+    else:
+        media.pop(key, None)
+    _write_json(AI_CHOICE_FILE, ai_choice)
+    schedule_usage_backup()
 
 
 def is_any_admin(uid: int) -> bool:
@@ -3151,6 +3189,51 @@ model_pick: dict[int, tuple[str, list[str]]] = {}     # админ -> (пров�
 MODEL_PAGE = 8
 
 
+def model_tags(name: str) -> str:
+    """Подсказка по названию модели: для чего она, скорее всего, подходит (это оценка, не гарантия)."""
+    n = name.lower()
+    words = set(re.split(r"[^a-z0-9]+", n))            # целые слова: «mini» не должно находиться в «gemini»
+    tags = []
+    m = re.search(r"(\d+(?:\.\d+)?)b(?![a-z])", n)
+    size = float(m.group(1)) if m else None
+    if words & {"coder", "codestral", "devstral", "code"}:
+        tags.append("💻")
+    if words & {"r1", "think", "thinking", "reasoning", "qwq", "o1", "o3", "o4"}:
+        tags.append("🤔")
+    if words & {"vl", "vision", "vlm", "omni", "multimodal"}:
+        tags.append("👁")
+    if words & {"lite", "flash", "mini", "nano", "small", "instant", "haiku", "turbo"} \
+            or (size is not None and size <= 13):
+        tags.append("⚡")
+    elif words & {"pro", "ultra", "large", "opus", "max", "maverick"} \
+            or (size is not None and size >= 100):
+        tags.append("🧠")
+    elif size is not None and size >= 30:
+        tags.append("⚖️")
+    return "".join(tags)
+
+
+MODEL_HELP = (
+    "ℹ️ <b>Какую модель выбрать</b>\n\n"
+    "Метки на кнопках определены по названию модели, это подсказка, а не гарантия.\n\n"
+    "⚡ <b>Быстрые и лёгкие</b> (flash, lite, mini, до ~13B). Отвечают за секунды. "
+    "Подходят для <code>.ии</code>, <code>.афк ии</code>, <code>.исправь</code> и обычного чата. "
+    "Хуже понимают сленг и сложные просьбы.\n\n"
+    "⚖️ <b>Средние</b> (30–100B). Золотая середина: нормальный русский, понимают подтекст. "
+    "Подходят для <code>.объясни</code>, <code>.ии</code> с указаниями и чата с ботом.\n\n"
+    "🧠 <b>Крупные и умные</b> (pro, 100B+). Лучше всего пишут и рассуждают, но медленнее и "
+    "быстрее упираются в лимиты. Подходят для <code>.код</code>, режима кода и сложных вопросов.\n\n"
+    "💻 <b>Для кода</b> (coder, codestral). Только для <code>.код</code> и режима кода, "
+    "в обычной переписке пишут хуже.\n\n"
+    "🤔 <b>Думающие</b> (r1, think, reasoning). Сначала рассуждают, поэтому отвечают долго. "
+    "Для <code>.ии</code> и АФК не бери, ответ придёт слишком поздно.\n\n"
+    "👁 <b>Умеют картинки</b> (vl, vision). Текст понимают как обычные, но бот им картинки "
+    "не отправляет, так что это просто доп. возможность.\n\n"
+    "<b>Важно:</b> выбор общий на весь бот. Если не знаешь, что брать, начни с ⚡ для скорости "
+    "или ⚖️ для качества. Для кода при необходимости переключайся на 🧠 или 💻."
+)
+
+
 def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     pid, ids = model_pick[admin_id]
     cfg = current_ai()
@@ -3159,11 +3242,13 @@ def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     text = (f"🎛 <b>Модель для {html_escape(cfg['label'])}</b>\n"
             f"Сейчас: <code>{html_escape(cfg['model'])}</code>\n"
             f"Моделей: {len(ids)} · страница {page + 1}/{pages}\n\n"
-            "Показаны только рабочие модели: платные и недоступные скрыты.")
+            "Показаны только рабочие модели: платные и недоступные скрыты.\n"
+            "⚡ быстрая · ⚖️ средняя · 🧠 умная · 💻 код · 🤔 думает долго · 👁 видит картинки")
     rows = []
     for i in range(page * MODEL_PAGE, min(len(ids), (page + 1) * MODEL_PAGE)):
         mark = "✅ " if ids[i] == cfg["model"] else ""
-        rows.append([btn((mark + ids[i])[:60], f"adm:aimm:{i}")])
+        tags = model_tags(ids[i])
+        rows.append([btn(((tags + " " if tags else "") + mark + ids[i])[:60], f"adm:aimm:{i}")])
     nav = []
     if page > 0:
         nav.append(btn("◀️", f"adm:aimp:{page - 1}"))
@@ -3171,10 +3256,319 @@ def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     if page < pages - 1:
         nav.append(btn("▶️", f"adm:aimp:{page + 1}"))
     rows.append(nav)
+    rows.append([btn("ℹ️ Что выбрать", "adm:aimh")])
     rows.append([btn("🔄 Проверить заново", "adm:aimx")])
     rows.append([btn("♻️ Вернуть модель по умолчанию", "adm:aimr")])
     rows.append([btn("⬅️ К выбору ИИ", "adm:aip")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
+# ---------- Каталог «Модели по задачам» (кнопка 🧠 ИИ-провайдер → 📚 Модели по задачам) ----------
+# Это подсказки: названия моделей у сервисов меняются. Если какая-то перестала работать — просто
+# поправь строку здесь (pid — ключ из AI_PROVIDERS, model — точное имя модели у сервиса).
+# kind: "text" — чат-модель (переключает провайдера и модель), "media" — модель картинок/правки фото,
+#       "info" — только справка (кнопки выбора нет).
+# scope: "global" — меняет общий ИИ бота, "code" — только .код и режим кода.
+AI_SECTIONS: dict[str, dict] = {
+    "chat": {
+        "title": "💬 Чат и ответы", "scope": "global", "kind": "text",
+        "about": "Для .ии, .афк ии, .объясни, .исправь и чата с ботом. Выбор меняет общий ИИ бота.",
+        "items": [
+            ("main", "openai/gpt-oss-120b", "GPT-OSS 120B · Groq",
+             "Умная и при этом быстрая. Лучший вариант «по умолчанию»: хороший русский, понимает подтекст."),
+            ("main", "llama-3.3-70b-versatile", "Llama 3.3 70B · Groq",
+             "Средняя, пишет живым разговорным языком. Хороша для .ии и АФК, где важен естественный тон."),
+            ("gemini", "gemini-flash-latest", "Gemini Flash · Google",
+             "Быстрая и аккуратная, отлично знает русский. Для чата и .объясни."),
+            ("gemini", "gemini-flash-lite-latest", "Gemini Flash-Lite · Google",
+             "Самая лёгкая у Google, щедрый бесплатный лимит. Для коротких ответов и АФК."),
+            ("openai", "gpt-4o-mini", "GPT-4o mini · OpenAI",
+             "Платная, но дешёвая и стабильная. Если нужен надёжный тон ответов."),
+            ("openrouter", "openrouter/free", "Авто-бесплатная · OpenRouter",
+             "OpenRouter сам выбирает любую бесплатную модель. Запасной вариант, качество плавает."),
+        ]},
+    "fast": {
+        "title": "⚡ Самые быстрые", "scope": "global", "kind": "text",
+        "about": "Отвечают за 1–2 секунды. Для АФК, .исправь и коротких ответов. Сложные просьбы и сленг понимают хуже.",
+        "items": [
+            ("main", "llama-3.1-8b-instant", "Llama 3.1 8B · Groq",
+             "Мгновенная. Идеальна для исправления текста и коротких реплик."),
+            ("main", "openai/gpt-oss-20b", "GPT-OSS 20B · Groq",
+             "Чуть умнее 8B и тоже очень быстрая. Хороший компромисс скорости и качества."),
+            ("cerebras", "llama3.1-8b", "Llama 3.1 8B · Cerebras",
+             "Рекордная скорость генерации. Для коротких ответов."),
+            ("gemini", "gemini-flash-lite-latest", "Gemini Flash-Lite · Google",
+             "Быстрая, с нормальным русским и большим лимитом."),
+        ]},
+    "code": {
+        "title": "💻 Код", "scope": "code", "kind": "text",
+        "about": "Выбор действует только на .код, режим кода и код из файлов. Обычный чат и .ии остаются на общем ИИ.",
+        "items": [
+            ("nvidia", "qwen/qwen3-coder-480b-a35b-instruct", "Qwen3 Coder 480B · NVIDIA",
+             "Специально обучена писать код. Для больших программ, ботов, файлов целиком."),
+            ("main", "openai/gpt-oss-120b", "GPT-OSS 120B · Groq",
+             "Сильна в коде и логике, при этом быстрая. Универсальный выбор для скриптов и правок."),
+            ("main", "moonshotai/kimi-k2-instruct-0905", "Kimi K2 · Groq",
+             "Хорошо справляется с длинными многошаговыми задачами и рефакторингом."),
+            ("deepseek", "deepseek-chat", "DeepSeek V3 · DeepSeek",
+             "Один из лучших по цене. Для кода и объяснения чужого кода. Нужен ключ DeepSeek."),
+            ("openrouter", "qwen/qwen3-coder:free", "Qwen3 Coder · OpenRouter (бесплатно)",
+             "Бесплатная версия кодовой модели. Может упираться в лимиты."),
+            ("gemini", "gemini-pro-latest", "Gemini Pro · Google",
+             "Держит очень большой контекст: для разбора длинных файлов. Может требовать платный тариф."),
+            ("openai", "gpt-4.1", "GPT-4.1 · OpenAI",
+             "Надёжна в коде и точно следует инструкциям. Платная."),
+        ]},
+    "think": {
+        "title": "🤔 Сложные задачи", "scope": "global", "kind": "text",
+        "about": "Сначала рассуждают, потом отвечают: математика, логика, сложные баги. Отвечают долго, для .ии и АФК не берите.",
+        "items": [
+            ("deepseek", "deepseek-reasoner", "DeepSeek R1 · DeepSeek",
+             "Классическая «думающая» модель: пошаговые рассуждения. Нужен ключ DeepSeek."),
+            ("openrouter", "deepseek/deepseek-r1:free", "DeepSeek R1 · OpenRouter (бесплатно)",
+             "То же рассуждение, но бесплатно. Бывает очередь и лимиты."),
+            ("main", "qwen/qwen3-32b", "Qwen3 32B · Groq",
+             "Думающая и при этом быстрее большинства благодаря Groq."),
+            ("openai", "o4-mini", "o4-mini · OpenAI",
+             "Рассуждающая модель OpenAI. Платная, сильна в математике и коде."),
+            ("gemini", "gemini-pro-latest", "Gemini Pro · Google",
+             "Умная, с рассуждением и большим контекстом. Может требовать платный тариф."),
+        ]},
+    "img": {
+        "title": "🎨 Картинки", "scope": "media", "kind": "media",
+        "about": "Для .рисуй. Сервис (Cloudflare / Pollinations / Gemini) выбирается кнопками при команде, "
+                 "а здесь выбирается модель внутри сервиса.",
+        "items": [
+            ("img_cf", "@cf/black-forest-labs/flux-1-schnell", "FLUX.1 schnell · Cloudflare",
+             "Бесплатный вариант по умолчанию. Быстро, хорошее качество для обычных картинок. Меняется в CF_IMG_MODEL."),
+            ("img_pl", "flux", "FLUX · Pollinations",
+             "Универсальная: арты, пейзажи, персонажи. Хороший баланс."),
+            ("img_pl", "turbo", "Turbo · Pollinations",
+             "Очень быстрая, качество проще. Для черновиков и мемов."),
+            ("img_pl", "gptimage", "GPT Image · Pollinations",
+             "Лучше понимает сложные описания и умеет надписи. Чаще требует кредиты."),
+            ("img_pl", "seedream", "Seedream · Pollinations",
+             "Реалистичные фото и красивые портреты. Чаще требует кредиты."),
+            ("img_gm", "gemini-2.5-flash-image", "Gemini Flash Image · Google",
+             "Хорошо понимает текст запроса и русские описания. Нужен платный тариф Google."),
+            ("img_gm", "gemini-3-pro-image-preview", "Gemini 3 Pro Image · Google",
+             "Самая детальная, с хорошими надписями. Платная, медленнее."),
+        ]},
+    "edit": {
+        "title": "✏️ Правка фото", "scope": "media", "kind": "media",
+        "about": "Для .фото: изменить картинку по описанию. Бесплатно через Cloudflare, общий дневной лимит с .рисуй.",
+        "items": [
+            ("edit", "@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 klein 4B",
+             "По умолчанию. Самая лёгкая и быстрая, меньше всего тратит лимит. Для простых правок."),
+            ("edit", "@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 klein 9B",
+             "Качественнее 4B, лучше сохраняет лицо и детали. Тратит чуть больше лимита."),
+            ("edit", "@cf/black-forest-labs/flux-2-dev", "FLUX.2 dev",
+             "Самая сильная: сложные правки, стиль, несколько изменений за раз. Тратит больше всего лимита."),
+        ]},
+    "video": {
+        "title": "🎬 Видео", "scope": "info", "kind": "info",
+        "about": "Для .видео (только главные админы). Модель выбирается кнопками прямо при команде.",
+        "items": [
+            (None, None, "Pollinations · LTX-2 / Wan / Seedance",
+             "Список моделей бот берёт у сервиса сам. LTX быстрый, Seedance аккуратнее по движению. Нужен IMG_API_KEY."),
+            (None, None, "Hugging Face · Wan 2.2",
+             "Самое качественное видео из доступных, но дольше и тратит месячный лимит. Нужен HF_TOKEN."),
+            (None, None, "Hugging Face · Wan 2.2 Lite",
+             "Облегчённая версия: быстрее и дешевле, качество ниже. Для проб."),
+        ]},
+    "voice": {
+        "title": "🎙 Голос", "scope": "info", "kind": "info",
+        "about": "Расшифровка и озвучка. Эти модели задаются переменными окружения.",
+        "items": [
+            (None, None, "Whisper large-v3-turbo · Groq",
+             "Расшифровка голосовых (.текст). Быстрая и точная, работает через ключ Groq (STT_MODEL)."),
+            (None, None, "Edge TTS · голоса Microsoft",
+             "Озвучка (.озвучь), бесплатно. Голоса: TTS_VOICE_RU / TTS_VOICE_UK / TTS_VOICE_EN."),
+        ]},
+}
+
+
+
+# Подписи для сравнения моделей: имя -> (скорость 1-3, качество 1-3, цена, для чего лучше всего, минус)
+# цена: "free" бесплатно (с лимитами), "cheap" дёшево, "paid" платно
+AI_SPECS: dict[str, tuple[int, int, str, str, str]] = {
+    # --- чат ---
+    "GPT-OSS 120B · Groq": (3, 3, "free", "универсальные ответы, объяснения, русский язык", "дневной лимит запросов на бесплатном тарифе"),
+    "Llama 3.3 70B · Groq": (3, 2, "free", "живая переписка от твоего имени (.ии, АФК)", "слабее в логике и коде"),
+    "Gemini Flash · Google": (2, 2, "free", "аккуратные объяснения и ровный русский", "иногда отказывает из-за фильтров"),
+    "Gemini Flash-Lite · Google": (3, 1, "free", "очень короткие ответы и АФК", "простые ответы, сложное не тянет"),
+    "GPT-4o mini · OpenAI": (2, 2, "cheap", "стабильный предсказуемый тон", "платная, нужен ключ OpenAI"),
+    "Авто-бесплатная · OpenRouter": (1, 1, "free", "запасной вариант, когда остальное недоступно", "качество и скорость непредсказуемы"),
+    # --- быстрые ---
+    "Llama 3.1 8B · Groq": (3, 1, "free", ".исправь и короткие реплики", "не понимает сленг и длинные просьбы"),
+    "GPT-OSS 20B · Groq": (3, 2, "free", "быстрый чат с нормальным умом", "уступает 120B на сложных вопросах"),
+    "Llama 3.1 8B · Cerebras": (3, 1, "free", "максимум скорости на коротких ответах", "та же простота, что у 8B; свои лимиты Cerebras"),
+    # --- код ---
+    "Qwen3 Coder 480B · NVIDIA": (1, 3, "free", "большие программы, боты, файлы целиком", "медленная, для обычного чата не нужна"),
+    "Kimi K2 · Groq": (2, 3, "free", "многошаговые задачи, рефакторинг", "лимиты Groq, бывает многословна"),
+    "DeepSeek V3 · DeepSeek": (2, 3, "cheap", "код и объяснение чужого кода за копейки", "нужен ключ DeepSeek"),
+    "Qwen3 Coder · OpenRouter (бесплатно)": (1, 2, "free", "попробовать кодовую модель бесплатно", "очереди и лимиты OpenRouter"),
+    "Gemini Pro · Google": (1, 3, "paid", "очень длинные файлы и большой контекст", "медленная, может требовать платный тариф"),
+    "GPT-4.1 · OpenAI": (2, 3, "paid", "точное выполнение инструкций в коде", "самая дорогая в списке"),
+    # --- думающие ---
+    "DeepSeek R1 · DeepSeek": (1, 3, "cheap", "математика, логика, сложные баги", "долго думает, ответ приходит не сразу"),
+    "DeepSeek R1 · OpenRouter (бесплатно)": (1, 3, "free", "то же рассуждение без оплаты", "очереди, лимиты, иногда обрыв ответа"),
+    "Qwen3 32B · Groq": (2, 2, "free", "быстрое рассуждение для средних задач", "на очень сложном слабее R1"),
+    "o4-mini · OpenAI": (2, 3, "paid", "точные расчёты и код с рассуждением", "платная, расходует много токенов"),
+    # --- отдельные подписи, когда модель встречается в нескольких разделах (ключ «раздел|имя») ---
+    "code|GPT-OSS 120B · Groq": (3, 3, "free", "скрипты, правки, объяснение кода", "на огромных проектах слабее специализированной Qwen3 Coder"),
+    "think|Gemini Pro · Google": (1, 3, "paid", "сложные вопросы с большим контекстом", "медленная, может требовать платный тариф"),
+    # --- картинки ---
+    "FLUX.1 schnell · Cloudflare": (3, 2, "free", "обычные картинки без затрат", "мелкие детали и надписи выходят хуже"),
+    "FLUX · Pollinations": (2, 2, "free", "арты, пейзажи, персонажи", "надписи на картинке выходят плохо"),
+    "Turbo · Pollinations": (3, 1, "free", "черновики и мемы", "упрощённая детализация"),
+    "GPT Image · Pollinations": (1, 3, "paid", "сложные описания и надписи", "чаще нужны кредиты, медленная"),
+    "Seedream · Pollinations": (2, 3, "paid", "реалистичные фото и портреты", "чаще нужны кредиты"),
+    "Gemini Flash Image · Google": (2, 3, "paid", "точное следование тексту запроса", "нужен платный тариф Google"),
+    "Gemini 3 Pro Image · Google": (1, 3, "paid", "максимум детализации и аккуратные надписи", "платная и медленная"),
+    # --- правка фото ---
+    "FLUX.2 klein 4B": (3, 1, "free", "простые правки: цвет, фон, мелкие изменения", "хуже сохраняет лицо и детали"),
+    "FLUX.2 klein 9B": (2, 2, "free", "правки с сохранением лица и деталей", "тратит больше дневного лимита, чем 4B"),
+    "FLUX.2 dev": (1, 3, "free", "сложные правки и смена стиля", "тратит больше всего лимита, дольше ждать"),
+    # --- видео ---
+    "Pollinations · LTX-2 / Wan / Seedance": (2, 2, "free", "быстрые короткие ролики, список моделей обновляется сам", "нужен IMG_API_KEY, лимиты сервиса"),
+    "Hugging Face · Wan 2.2": (1, 3, "free", "самое качественное видео", "дольше всех и тратит месячный лимит"),
+    "Hugging Face · Wan 2.2 Lite": (2, 1, "free", "быстрые пробные ролики", "качество заметно ниже"),
+    # --- голос ---
+    "Whisper large-v3-turbo · Groq": (3, 3, "free", "расшифровка голосовых (.текст)", "работает только через ключ Groq"),
+    "Edge TTS · голоса Microsoft": (3, 2, "free", "озвучка (.озвучь), много языков", "интонации роботизированные"),
+}
+_PRICE = {"free": "🆓 бесплатно", "cheap": "💲 дёшево", "paid": "💲💲 платно"}
+
+
+def ais_lock(sec: str, it: tuple) -> str | None:
+    """Почему пункт недоступен (None — можно выбирать)."""
+    sid, model = it[0], it[1]
+    kind = AI_SECTIONS[sec]["kind"]
+    if kind == "info":
+        return None
+    if kind == "text":
+        cfg = AI_PROVIDERS.get(sid)
+        if not cfg or not cfg["key"]:
+            return f"нужен {cfg['env'] if cfg else sid}"
+        if sid == "main" and "groq.com" not in cfg["url"]:
+            return "основной ИИ — не Groq"
+        if sid == "deepseek" and "deepseek.com" not in cfg["url"]:
+            return "нужен DEEPSEEK_API_KEY"
+        return None
+    if sid == "img_gm" and not os.getenv("GEMINI_API_KEY"):
+        return "нужен GEMINI_API_KEY"
+    if sid in ("edit", "img_cf") and not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        return "нужны CF_ACCOUNT_ID и CF_API_TOKEN"
+    return None
+
+
+def ais_current(sec: str, it: tuple) -> bool:
+    sid, model = it[0], it[1]
+    sc = AI_SECTIONS[sec]
+    if sc["kind"] == "text":
+        if sc["scope"] == "code":
+            sel = (ai_choice.get("tasks") or {}).get("code") or {}
+            return sel.get("pid") == sid and sel.get("model") == model
+        return current_ai_id() == sid and current_ai()["model"] == model
+    if sc["kind"] == "media":
+        defaults = {"img_cf": CF_IMG_MODEL, "img_pl": IMG_MODEL, "img_gm": GEMINI_IMG_MODEL,
+                    "edit": CF_EDIT_MODEL}
+        if sid == "img_cf":
+            return model == CF_IMG_MODEL
+        return media_model(sid, defaults[sid]) == model
+    return False
+
+
+def aic_view() -> tuple[str, InlineKeyboardMarkup]:
+    code_sel = (ai_choice.get("tasks") or {}).get("code")
+    text = ("📚 <b>Модели по задачам</b>\n\n"
+            "Выбери раздел: внутри — подходящие модели и пояснение, для чего каждая годится.\n\n"
+            f"💬 Общий ИИ: <b>{html_escape(current_ai()['label'])}</b> · "
+            f"<code>{html_escape(current_ai()['model'])}</code>\n")
+    if code_sel:
+        text += f"💻 Для кода: <code>{html_escape(code_sel['model'])}</code>\n"
+    else:
+        text += "💻 Для кода: как у общего ИИ\n"
+    secs = list(AI_SECTIONS.items())
+    rows = []
+    for i in range(0, len(secs), 2):
+        rows.append([btn(v["title"], f"adm:aics:{k}") for k, v in secs[i:i + 2]])
+    rows.append([btn("⬅️ К выбору ИИ", "adm:aip")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def ais_view(sec: str) -> tuple[str, InlineKeyboardMarkup]:
+    if sec not in AI_SECTIONS:
+        return aic_view()
+    sc = AI_SECTIONS[sec]
+    text = f"<b>{sc['title']}</b>\n{html_escape(sc['about'])}\n"
+    q_name = "🧠 качество" if sc["kind"] == "text" else "⭐ качество"
+    text += f"\nКак читать: ⚡ скорость · {q_name} · цена (●●● — максимум)\n"
+    if sc["scope"] == "code":
+        sel = (ai_choice.get("tasks") or {}).get("code")
+        text += ("\nСейчас для кода: " + (f"<code>{html_escape(sel['model'])}</code>" if sel
+                                           else "как у общего ИИ") + "\n")
+    elif sc["scope"] == "global":
+        text += f"\nСейчас общий ИИ: <code>{html_escape(current_ai()['model'])}</code>\n"
+    rows = []
+    for i, it in enumerate(sc["items"]):
+        lock = ais_lock(sec, it)
+        cur = ais_current(sec, it)
+        mark = "✅ " if cur else ("🔒 " if lock else "")
+        text += f"\n{mark}<b>{html_escape(it[2])}</b>\n{html_escape(it[3])}"
+        sp = AI_SPECS.get(f"{sec}|{it[2]}") or AI_SPECS.get(it[2])
+        if sp:
+            q_icon = "🧠" if sc["kind"] == "text" else "⭐"
+            text += (f"\n⚡ {'●' * sp[0]}{'○' * (3 - sp[0])} · {q_icon} {'●' * sp[1]}{'○' * (3 - sp[1])}"
+                     f" · {_PRICE.get(sp[2], sp[2])}"
+                     f"\n👍 Лучше всего: {html_escape(sp[3])}"
+                     f"\n👎 Минус: {html_escape(sp[4])}")
+        if lock:
+            text += f"\n🔒 <i>{html_escape(lock)}</i>"
+        text += "\n"
+        if sc["kind"] != "info" and it[0] != "img_cf":
+            rows.append([btn(f"{mark}{it[2]}"[:60], f"adm:aicp:{sec}:{i}")])
+    if sc["kind"] == "text" and sc["scope"] == "code":
+        rows.append([btn("♻️ Код: как у общего ИИ", f"adm:aicr:{sec}")])
+    elif sc["kind"] == "media":
+        rows.append([btn("♻️ Вернуть по умолчанию", f"adm:aicr:{sec}")])
+    if sc["kind"] == "text":
+        text += ("\nℹ️ Список — подсказка. Если модель не отвечает, нажми «🧪 Проверить текущий» "
+                 "в меню ИИ или выбери другую.")
+    rows.append([btn("⬅️ К разделам", "adm:aic")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def ais_pick(sec: str, idx: int) -> str:
+    sc = AI_SECTIONS.get(sec)
+    if not sc or sc["kind"] == "info" or not (0 <= idx < len(sc["items"])):
+        return "Модель не найдена"
+    it = sc["items"][idx]
+    lock = ais_lock(sec, it)
+    if lock:
+        return f"Недоступно: {lock}"
+    if sc["kind"] == "text":
+        if sc["scope"] == "code":
+            set_ai_task("code", it[0], it[1])
+            return "Для кода: " + it[2]
+        set_ai_choice(it[0])
+        set_ai_model(it[0], it[1])
+        return "Выбрано: " + it[2]
+    set_media_model(it[0], it[1])
+    return "Выбрано: " + it[2]
+
+
+def ais_reset(sec: str) -> None:
+    sc = AI_SECTIONS.get(sec)
+    if not sc:
+        return
+    if sc["kind"] == "text" and sc["scope"] == "code":
+        set_ai_task("code", None)
+    elif sc["kind"] == "media":
+        for key in {it[0] for it in sc["items"]}:
+            set_media_model(key, None)
 
 
 def aip_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -3189,8 +3583,9 @@ def aip_view() -> tuple[str, InlineKeyboardMarkup]:
     off = [f"{cfg['label']} (нужен {cfg['env']})" for cfg in AI_PROVIDERS.values() if not cfg["key"]]
     if off:
         text += "\n\n⚪ Не подключены:\n" + "\n".join(html_escape(x) for x in off)
+    rows.append([btn("📚 Модели по задачам (код, картинки…)", "adm:aic")])
     rows.append([btn("🧪 Проверить текущий", "adm:aipt")])
-    rows.append([btn("🎛 Выбрать модель", "adm:aim")])
+    rows.append([btn("🎛 Все рабочие модели", "adm:aim")])
     rows.append([btn("⬅️ В меню", "adm:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3591,7 +3986,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
-               "aip", "aips", "aipt", "aim", "aimx", "aimp", "aimm", "aimr"):
+               "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
+               "aic", "aics", "aicp", "aicr"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -3863,6 +4259,10 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             model_pick[admin_id] = (current_ai_id(), ids)
             await show(model_view(admin_id, 0))
 
+    elif act == "aimh":
+        await edit_panel(cq, MODEL_HELP, InlineKeyboardMarkup(
+            inline_keyboard=[[btn("⬅️ К списку моделей", "adm:aimp:0")]]))
+
     elif act in ("aimp", "aimm", "aimr"):
         pick = model_pick.get(admin_id)
         if act == "aimr":
@@ -3882,6 +4282,22 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                 await show(aip_view())
             else:
                 notice = "Модель не найдена"
+
+    elif act == "aic":
+        await show(aic_view())
+
+    elif act == "aics":
+        await show(ais_view(arg))
+
+    elif act == "aicp":
+        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
+        notice = ais_pick(arg, idx)
+        await show(ais_view(arg))
+
+    elif act == "aicr":
+        ais_reset(arg)
+        notice = "Сброшено"
+        await show(ais_view(arg))
 
     elif act == "ads":
         await show(await admins_view())
@@ -4117,7 +4533,8 @@ async def code_answer(m: Message, prompt: str) -> None:
     hist = code_history[m.chat.id]
     hist.append({"role": "user", "content": prompt})
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
-    answer = await ask_ai(list(hist), AI_SYSTEM_CODE, uid=m.from_user.id, timeout=180)
+    answer = await ask_ai(list(hist), AI_SYSTEM_CODE, uid=m.from_user.id, timeout=180,
+                          task="code")
     if answer.startswith("⚠️"):
         hist.pop()                              # не засоряем историю неудачным запросом
         await m.answer(answer)
