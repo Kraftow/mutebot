@@ -38,7 +38,8 @@
 Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts huggingface_hub)
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
 Необязательные запасные ИИ (выбираются в админ-панели → 🧠 ИИ-провайдер):
-  GEMINI_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY (+ *_MODEL при желании)
+  GEMINI_API_KEY, OPENAI_API_KEY, SAMBANOVA_API_KEY, NVIDIA_API_KEY, CEREBRAS_API_KEY,
+  OPENROUTER_API_KEY, DEEPSEEK_API_KEY (+ *_MODEL при желании)
 """
 
 import asyncio
@@ -194,6 +195,18 @@ AI_PROVIDERS: dict[str, dict] = {
                                 "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
                "key": os.getenv("GEMINI_API_KEY"),
                "model": os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")},
+    "openai": {"label": "🤖 OpenAI (ChatGPT)", "env": "OPENAI_API_KEY",
+               "url": os.getenv("OPENAI_API_URL", "https://api.openai.com/v1/chat/completions"),
+               "key": os.getenv("OPENAI_API_KEY"),
+               "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini")},
+    "sambanova": {"label": "🚀 SambaNova", "env": "SAMBANOVA_API_KEY",
+                  "url": "https://api.sambanova.ai/v1/chat/completions",
+                  "key": os.getenv("SAMBANOVA_API_KEY"),
+                  "model": os.getenv("SAMBANOVA_MODEL", "Meta-Llama-3.3-70B-Instruct")},
+    "nvidia": {"label": "🟩 NVIDIA NIM", "env": "NVIDIA_API_KEY",
+               "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+               "key": os.getenv("NVIDIA_API_KEY"),
+               "model": os.getenv("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")},
     "cerebras": {"label": "🧠 Cerebras", "env": "CEREBRAS_API_KEY",
                  "url": "https://api.cerebras.ai/v1/chat/completions",
                  "key": os.getenv("CEREBRAS_API_KEY"),
@@ -1029,6 +1042,48 @@ async def img_pollinations(prompt: str) -> bytes:
     raise RuntimeError(f"Pollinations: {reason}")
 
 
+# --- .рисуй через Gemini (Nano Banana). Нужен платный тариф Google (включённый billing) ---
+GEMINI_IMG_MODEL = os.getenv("GEMINI_IMG_MODEL", "gemini-2.5-flash-image")
+
+
+async def img_gemini(prompt: str) -> bytes:
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("не задан GEMINI_API_KEY")
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{GEMINI_IMG_MODEL}:generateContent")
+    body = {"contents": [{"parts": [{"text": prompt[:2000]}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]}}
+    async with aiohttp.ClientSession() as s:
+        async with s.post(url, json=body, headers={"x-goog-api-key": key},
+                          timeout=aiohttp.ClientTimeout(total=120)) as r:
+            status = r.status
+            data = await r.json(content_type=None)
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    cands = (data.get("candidates") or []) if isinstance(data, dict) else []
+    for part in ((cands[0].get("content") or {}).get("parts") or []) if cands else []:
+        inline = part.get("inlineData") or part.get("inline_data")
+        if inline and inline.get("data"):
+            return base64.b64decode(inline["data"])
+    print("Ошибка Gemini (картинка):", status, str(data)[:400])
+    err = data.get("error") if isinstance(data, dict) else None
+    msg = (err.get("message") if isinstance(err, dict) else "") or ""
+    low = msg.lower()
+    if status == 429 or "quota" in low or "limit: 0" in low:
+        raise RuntimeError("Gemini: для картинок нужен платный тариф (включи billing в Google AI Studio) "
+                           "или лимит исчерпан")
+    if status in (401, 403):
+        raise RuntimeError("Gemini: ключ не принят или нет доступа к модели картинок")
+    if status == 404:
+        raise RuntimeError(f"Gemini: модель {GEMINI_IMG_MODEL} недоступна")
+    if isinstance(data, dict) and (data.get("promptFeedback") or {}).get("blockReason"):
+        raise RuntimeError("Gemini: запрос отклонён фильтром безопасности")
+    if cands and cands[0].get("finishReason") not in (None, "STOP"):
+        raise RuntimeError(f"Gemini: картинка не создана ({cands[0].get('finishReason')})")
+    raise RuntimeError(f"Gemini: {msg[:120] or 'пустой ответ'}")
+
+
 draw_pending: dict[str, dict] = {}     # токен -> данные запроса, пока админ выбирает сервис
 DRAW_CHOICE_TTL = 60                   # сколько секунд ждём выбор
 
@@ -1047,9 +1102,11 @@ async def run_draw(conn_id: str, chat_id: int, msg_id: int, prompt: str,
             if not (CF_ACCOUNT_ID and CF_API_TOKEN):
                 raise RuntimeError("бесплатная генерация не настроена (CF_ACCOUNT_ID, CF_API_TOKEN)")
             data = await img_cloudflare(prompt)
+        elif provider == "gm":
+            data = await img_gemini(prompt)
         else:
             data = await img_pollinations(prompt)
-        print(f"Нарисовал: {'Cloudflare' if provider == 'cf' else 'Pollinations'}")
+        print(f"Нарисовал: {provider}")
         await delete_msg(conn_id, msg_id, chat_id)
         await bot.send_photo(chat_id, BufferedInputFile(data, "image.jpg"),
                              business_connection_id=conn_id)
@@ -1078,6 +1135,8 @@ async def draw_cmd(m: Message) -> None:
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🆓 Cloudflare (бесплатно)", callback_data=f"draw:{token}:cf")],
             [InlineKeyboardButton(text="💎 Pollinations (кредиты)", callback_data=f"draw:{token}:pl")],
+            *([[InlineKeyboardButton(text="✨ Gemini (платно)", callback_data=f"draw:{token}:gm")]]
+              if os.getenv("GEMINI_API_KEY") else []),
             [InlineKeyboardButton(text="✖️ Отмена", callback_data=f"draw:{token}:x")],
         ])
         msg_id = await replace_text(m, "🎨 Чем рисовать?", kb)
@@ -1111,7 +1170,7 @@ async def on_draw_choice(cq: CallbackQuery) -> None:
         return
     msg_id = await set_text(p["conn_id"], p["chat_id"], p["msg_id"], "🎨 Рисую...")
     asyncio.create_task(run_draw(p["conn_id"], p["chat_id"], msg_id, p["prompt"],
-                                 p["owner_id"], "pl" if choice == "pl" else "cf"))
+                                 p["owner_id"], choice if choice in ("pl", "gm") else "cf"))
 
 
 # --- .видео (только главные админы) ---
