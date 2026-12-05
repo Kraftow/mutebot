@@ -3049,13 +3049,102 @@ async def fetch_model_ids() -> tuple[list[str], str | None]:
                 if "generateContent" in (m_.get("supportedGenerationMethods") or []):
                     ids.append(str(m_.get("name", "")).removeprefix("models/"))
         else:
+            is_or = "openrouter.ai" in cfg["url"]
             for m_ in data.get("data") or []:
-                if isinstance(m_, dict) and m_.get("id"):
-                    ids.append(str(m_["id"]))
+                if not (isinstance(m_, dict) and m_.get("id")):
+                    continue
+                if is_or:                      # у OpenRouter в списке есть цены — берём только нулевые
+                    pr = m_.get("pricing") or {}
+                    try:
+                        free = float(pr.get("prompt", 1)) == 0 and float(pr.get("completion", 1)) == 0
+                    except (TypeError, ValueError):
+                        free = False
+                    if not (free or str(m_["id"]).endswith(":free")):
+                        continue
+                ids.append(str(m_["id"]))
     ids = sorted({i for i in ids if i and not any(k in i.lower() for k in _NOT_CHAT)})
     if not ids:
         return [], f"Список пуст: {str(data)[:200]}"
     return ids, None
+
+
+probe_cache: dict[str, tuple[float, list[str]]] = {}   # провайдер -> (когда проверяли, рабочие модели)
+PROBE_TTL = 1800                                          # сек, как долго помним результат проверки
+
+
+async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: str) -> str:
+    """Пробный запрос в 1 слово. 'ok' — отвечает, 'bad' — платная/нет доступа/нет модели,
+    'auth' — ключ не принят."""
+    token_field = "max_tokens"
+    for attempt in range(3):
+        try:
+            if pid == "gemini":
+                url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                       f"{model}:generateContent")
+                headers = {"x-goog-api-key": cfg["key"]}
+                body = {"contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+                        "generationConfig": {"maxOutputTokens": 16}}
+            else:
+                url = cfg["url"]
+                headers = {"Authorization": f"Bearer {cfg['key']}"}
+                body = {"model": model, "messages": [{"role": "user", "content": "ok"}],
+                        token_field: 16}
+            async with sess.post(url, json=body, headers=headers,
+                                 timeout=aiohttp.ClientTimeout(total=25)) as r:
+                status = r.status
+                data = await r.json(content_type=None)
+        except Exception:
+            return "bad"                      # не ответила за 25 сек — для бота не годится
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        text = str(data).lower()
+        if status == 200:
+            ok = isinstance(data, dict) and (data.get("choices") or data.get("candidates"))
+            return "ok" if ok else "bad"
+        if status == 401:
+            return "auth"
+        if status == 400 and token_field == "max_tokens" and "max_tokens" in text and pid != "gemini":
+            token_field = "max_completion_tokens"     # новые модели просят другое имя поля
+            continue
+        if status == 429:
+            if any(k in text for k in ("limit: 0", "billing", "payment")):
+                return "bad"
+            if attempt < 2:
+                await asyncio.sleep(3)        # просто частота запросов — подождём и повторим
+                continue
+            return "ok"
+        if status in (500, 502, 503, 504) and any(k in text for k in ("demand", "overload", "unavailable")):
+            return "ok"                       # временная перегрузка, модель в принципе рабочая
+        return "bad"                          # 402/403/404/410 и прочее: платная или недоступна
+    return "bad"
+
+
+async def usable_models(force: bool = False) -> tuple[list[str], str | None]:
+    """Только те модели, которыми можно пользоваться с твоим ключом (результат помним 30 минут)."""
+    pid = current_ai_id()
+    cfg = current_ai()
+    cached = probe_cache.get(pid)
+    if cached and not force and time.time() - cached[0] < PROBE_TTL:
+        return cached[1], None
+    ids, err = await fetch_model_ids()
+    if err:
+        return [], err
+    if "openrouter.ai" in cfg["url"]:
+        ok = ids                              # бесплатные уже отобраны по прайсу
+    else:
+        sem = asyncio.Semaphore(5)
+        async with aiohttp.ClientSession() as sess:
+            async def one(m: str) -> tuple[str, str]:
+                async with sem:
+                    return m, await probe_model(sess, cfg, pid, m)
+            res = await asyncio.gather(*(one(m) for m in ids[:150]))
+        if any(r == "auth" for _, r in res):
+            return [], "Ключ не принят сервисом (401). Проверь переменную с ключом."
+        ok = [m for m, r in res if r == "ok"]
+    if not ok:
+        return [], "Не нашлось ни одной рабочей модели: возможно, нужна оплата или у ключа нет доступа."
+    probe_cache[pid] = (time.time(), ok)
+    return ok, None
 
 
 model_pick: dict[int, tuple[str, list[str]]] = {}     # админ -> (провайдер, список моделей)
@@ -3070,7 +3159,7 @@ def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     text = (f"🎛 <b>Модель для {html_escape(cfg['label'])}</b>\n"
             f"Сейчас: <code>{html_escape(cfg['model'])}</code>\n"
             f"Моделей: {len(ids)} · страница {page + 1}/{pages}\n\n"
-            "Выбери модель кнопкой. Если одна не работает — пробуй другую.")
+            "Показаны только рабочие модели: платные и недоступные скрыты.")
     rows = []
     for i in range(page * MODEL_PAGE, min(len(ids), (page + 1) * MODEL_PAGE)):
         mark = "✅ " if ids[i] == cfg["model"] else ""
@@ -3082,6 +3171,7 @@ def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     if page < pages - 1:
         nav.append(btn("▶️", f"adm:aimp:{page + 1}"))
     rows.append(nav)
+    rows.append([btn("🔄 Проверить заново", "adm:aimx")])
     rows.append([btn("♻️ Вернуть модель по умолчанию", "adm:aimr")])
     rows.append([btn("⬅️ К выбору ИИ", "adm:aip")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -3501,7 +3591,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
-               "aip", "aips", "aipt", "aim", "aimp", "aimm", "aimr"):
+               "aip", "aips", "aipt", "aim", "aimx", "aimp", "aimm", "aimr"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -3761,12 +3851,14 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         res = ans[:300] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
         await bot.send_message(admin_id, "🧪 " + res)
 
-    elif act == "aim":
-        await cq.answer("Загружаю список моделей…")
+    elif act in ("aim", "aimx"):
+        await cq.answer("Проверяю, какие модели работают, до минуты…")
         answered = True
-        ids, err = await fetch_model_ids()
+        await edit_panel(cq, "⏳ Проверяю, какие модели доступны с твоим ключом…")
+        ids, err = await usable_models(force=(act == "aimx"))
         if err:
-            await bot.send_message(admin_id, "⚠️ " + err)
+            await edit_panel(cq, "⚠️ " + html_escape(err), InlineKeyboardMarkup(
+                inline_keyboard=[[btn("🔄 Ещё раз", "adm:aimx")], [btn("⬅️ К выбору ИИ", "adm:aip")]]))
         else:
             model_pick[admin_id] = (current_ai_id(), ids)
             await show(model_view(admin_id, 0))
