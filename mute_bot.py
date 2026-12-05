@@ -202,11 +202,11 @@ AI_PROVIDERS: dict[str, dict] = {
     "sambanova": {"label": "🚀 SambaNova", "env": "SAMBANOVA_API_KEY",
                   "url": "https://api.sambanova.ai/v1/chat/completions",
                   "key": os.getenv("SAMBANOVA_API_KEY"),
-                  "model": os.getenv("SAMBANOVA_MODEL", "Meta-Llama-3.3-70B-Instruct")},
+                  "model": os.getenv("SAMBANOVA_MODEL", "gpt-oss-120b")},
     "nvidia": {"label": "🟩 NVIDIA NIM", "env": "NVIDIA_API_KEY",
                "url": "https://integrate.api.nvidia.com/v1/chat/completions",
                "key": os.getenv("NVIDIA_API_KEY"),
-               "model": os.getenv("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")},
+               "model": os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")},
     "cerebras": {"label": "🧠 Cerebras", "env": "CEREBRAS_API_KEY",
                  "url": "https://api.cerebras.ai/v1/chat/completions",
                  "key": os.getenv("CEREBRAS_API_KEY"),
@@ -652,15 +652,22 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
                 url, json=payload, headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as r:
+                http_status = r.status
                 data = await r.json(content_type=None)
         # Gemini при ошибках отдаёт список [{"error": {...}}]
         if isinstance(data, list):
             data = data[0] if data else {}
         if not isinstance(data, dict) or "choices" not in data:
-            err = data.get("error") if isinstance(data, dict) else data
+            err = None
+            if isinstance(data, dict):     # у разных сервисов ошибка лежит в разных полях
+                err = (data.get("error") or data.get("detail") or data.get("message")
+                       or data.get("title"))
             if isinstance(err, dict):
-                err = err.get("message") or err
-            return f"⚠️ Ошибка ИИ: {err}"
+                err = err.get("message") or err.get("detail") or err
+            if not err:
+                err = str(data)[:200] if data else "пустой ответ"
+            print("Ошибка ИИ:", cfg["label"], http_status, str(data)[:300])
+            return f"⚠️ Ошибка ИИ ({http_status}): {err}"
         answer = (data["choices"][0]["message"]["content"] or "").strip() or "…"
         record_usage(uid, data, system, messages, answer)
         return answer
@@ -1968,7 +1975,22 @@ def current_ai_id() -> str:
 
 
 def current_ai() -> dict:
-    return AI_PROVIDERS[current_ai_id()]
+    pid = current_ai_id()
+    cfg = dict(AI_PROVIDERS[pid])
+    chosen = (ai_choice.get("models") or {}).get(pid)   # модель, выбранная кнопкой в панели
+    if chosen:
+        cfg["model"] = chosen
+    return cfg
+
+
+def set_ai_model(pid: str, model: str | None) -> None:
+    models = ai_choice.setdefault("models", {})
+    if model:
+        models[pid] = model
+    else:
+        models.pop(pid, None)
+    _write_json(AI_CHOICE_FILE, ai_choice)
+    schedule_usage_backup()
 
 
 def set_ai_choice(pid: str) -> None:
@@ -2998,9 +3020,76 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+_NOT_CHAT = ("embed", "rerank", "whisper", "tts", "guard", "reward", "clip", "ocr", "parse",
+             "diffusion", "flux", "stable", "image", "imagen", "veo", "audio", "moderation",
+             "transcri", "speech", "retriev", "safety")
+
+
+async def fetch_model_ids() -> tuple[list[str], str | None]:
+    """Список чат-моделей текущего ИИ. Возвращает (список, текст ошибки)."""
+    cfg = current_ai()
+    pid = current_ai_id()
+    if pid == "gemini":
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+        headers = {"x-goog-api-key": cfg["key"]}
+    else:
+        url = cfg["url"].rsplit("/chat/completions", 1)[0] + "/models"
+        headers = {"Authorization": f"Bearer {cfg['key']}"}
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get(url, headers=headers,
+                                timeout=aiohttp.ClientTimeout(total=30)) as r:
+                data = await r.json(content_type=None)
+    except Exception as e:
+        return [], f"Не удалось получить список: {e}"
+    ids: list[str] = []
+    if isinstance(data, dict):
+        if pid == "gemini":
+            for m_ in data.get("models") or []:
+                if "generateContent" in (m_.get("supportedGenerationMethods") or []):
+                    ids.append(str(m_.get("name", "")).removeprefix("models/"))
+        else:
+            for m_ in data.get("data") or []:
+                if isinstance(m_, dict) and m_.get("id"):
+                    ids.append(str(m_["id"]))
+    ids = sorted({i for i in ids if i and not any(k in i.lower() for k in _NOT_CHAT)})
+    if not ids:
+        return [], f"Список пуст: {str(data)[:200]}"
+    return ids, None
+
+
+model_pick: dict[int, tuple[str, list[str]]] = {}     # админ -> (провайдер, список моделей)
+MODEL_PAGE = 8
+
+
+def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    pid, ids = model_pick[admin_id]
+    cfg = current_ai()
+    pages = max(1, -(-len(ids) // MODEL_PAGE))
+    page = min(max(page, 0), pages - 1)
+    text = (f"🎛 <b>Модель для {html_escape(cfg['label'])}</b>\n"
+            f"Сейчас: <code>{html_escape(cfg['model'])}</code>\n"
+            f"Моделей: {len(ids)} · страница {page + 1}/{pages}\n\n"
+            "Выбери модель кнопкой. Если одна не работает — пробуй другую.")
+    rows = []
+    for i in range(page * MODEL_PAGE, min(len(ids), (page + 1) * MODEL_PAGE)):
+        mark = "✅ " if ids[i] == cfg["model"] else ""
+        rows.append([btn((mark + ids[i])[:60], f"adm:aimm:{i}")])
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️", f"adm:aimp:{page - 1}"))
+    nav.append(btn(f"{page + 1}/{pages}", "adm:noop"))
+    if page < pages - 1:
+        nav.append(btn("▶️", f"adm:aimp:{page + 1}"))
+    rows.append(nav)
+    rows.append([btn("♻️ Вернуть модель по умолчанию", "adm:aimr")])
+    rows.append([btn("⬅️ К выбору ИИ", "adm:aip")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def aip_view() -> tuple[str, InlineKeyboardMarkup]:
     cur_id = current_ai_id()
-    cur = AI_PROVIDERS[cur_id]
+    cur = current_ai()
     text = (f"🧠 <b>ИИ для бота</b>\n\nСейчас: <b>{html_escape(cur['label'])}</b>\n"
             f"Модель: <code>{html_escape(cur['model'])}</code>\n\n"
             "Выбор действует на всё: .ии, .афк ии, .объясни, .исправь, чат с ботом "
@@ -3011,6 +3100,7 @@ def aip_view() -> tuple[str, InlineKeyboardMarkup]:
     if off:
         text += "\n\n⚪ Не подключены:\n" + "\n".join(html_escape(x) for x in off)
     rows.append([btn("🧪 Проверить текущий", "adm:aipt")])
+    rows.append([btn("🎛 Выбрать модель", "adm:aim")])
     rows.append([btn("⬅️ В меню", "adm:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3411,7 +3501,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
-               "aip", "aips", "aipt"):
+               "aip", "aips", "aipt", "aim", "aimp", "aimm", "aimr"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -3670,6 +3760,36 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                            "Отвечай очень коротко.", timeout=45)
         res = ans[:300] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
         await bot.send_message(admin_id, "🧪 " + res)
+
+    elif act == "aim":
+        await cq.answer("Загружаю список моделей…")
+        answered = True
+        ids, err = await fetch_model_ids()
+        if err:
+            await bot.send_message(admin_id, "⚠️ " + err)
+        else:
+            model_pick[admin_id] = (current_ai_id(), ids)
+            await show(model_view(admin_id, 0))
+
+    elif act in ("aimp", "aimm", "aimr"):
+        pick = model_pick.get(admin_id)
+        if act == "aimr":
+            set_ai_model(current_ai_id(), None)
+            notice = "Модель по умолчанию"
+            await show(aip_view())
+        elif not pick or pick[0] != current_ai_id():
+            notice = "Список устарел — открой «Выбрать модель» заново"
+            await show(aip_view())
+        elif act == "aimp":
+            await show(model_view(admin_id, int(arg) if arg.isdigit() else 0))
+        else:
+            idx = int(arg) if arg.isdigit() else -1
+            if 0 <= idx < len(pick[1]):
+                set_ai_model(pick[0], pick[1][idx])
+                notice = "Выбрано: " + pick[1][idx][:150]
+                await show(aip_view())
+            else:
+                notice = "Модель не найдена"
 
     elif act == "ads":
         await show(await admins_view())
