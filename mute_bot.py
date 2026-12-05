@@ -634,6 +634,18 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
 
 async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
                  timeout: int = 90, task: str | None = None) -> str:
+    ans = await _ask_ai_once(messages, system, uid, timeout, task)
+    if (task and (ai_choice.get("tasks") or {}).get(task)
+            and ans.startswith(("⚠️ Ошибка ИИ (404)", "⚠️ Ошибка ИИ (410)"))):
+        # выбранная для задачи модель пропала у сервиса — снимаем её и отвечаем общим ИИ
+        print("Модель для задачи", task, "недоступна, возвращаю общий ИИ:", ans[:160])
+        set_ai_task(task, None)
+        ans = await _ask_ai_once(messages, system, uid, timeout, None)
+    return ans
+
+
+async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None,
+                       timeout: int = 90, task: str | None = None) -> str:
     pid, cfg = ai_for(task)                  # выбранный в админ-панели ИИ (для кода может быть свой)
     if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
@@ -3305,8 +3317,10 @@ AI_SECTIONS: dict[str, dict] = {
         "title": "💻 Код", "scope": "code", "kind": "text",
         "about": "Выбор действует только на .код, режим кода и код из файлов. Обычный чат и .ии остаются на общем ИИ.",
         "items": [
-            ("nvidia", "qwen/qwen3-coder-480b-a35b-instruct", "Qwen3 Coder 480B · NVIDIA",
-             "Специально обучена писать код. Для больших программ, ботов, файлов целиком."),
+            ("nvidia", "z-ai/glm-5.3", "GLM-5.3 · NVIDIA",
+             "Флагман для кода и агентных задач, контекст 1M. Для больших программ, ботов, файлов целиком."),
+            ("nvidia", "poolside/laguna-xs-2.1", "Laguna XS 2.1 · NVIDIA",
+             "Кодовая модель Poolside, контекст 262K. Легче и быстрее GLM, для скриптов и правок."),
             ("main", "openai/gpt-oss-120b", "GPT-OSS 120B · Groq",
              "Сильна в коде и логике, при этом быстрая. Универсальный выбор для скриптов и правок."),
             ("main", "moonshotai/kimi-k2-instruct-0905", "Kimi K2 · Groq",
@@ -3405,7 +3419,8 @@ AI_SPECS: dict[str, tuple[int, int, str, str, str]] = {
     "GPT-OSS 20B · Groq": (3, 2, "free", "быстрый чат с нормальным умом", "уступает 120B на сложных вопросах"),
     "Llama 3.1 8B · Cerebras": (3, 1, "free", "максимум скорости на коротких ответах", "та же простота, что у 8B; свои лимиты Cerebras"),
     # --- код ---
-    "Qwen3 Coder 480B · NVIDIA": (1, 3, "free", "большие программы, боты, файлы целиком", "медленная, для обычного чата не нужна"),
+    "GLM-5.3 · NVIDIA": (1, 3, "free", "большие программы, боты, файлы целиком", "медленная; NVIDIA меняет бесплатные модели без предупреждения"),
+    "Laguna XS 2.1 · NVIDIA": (2, 2, "free", "скрипты и правки кода", "слабее GLM на больших проектах; бесплатный доступ может закрыться"),
     "Kimi K2 · Groq": (2, 3, "free", "многошаговые задачи, рефакторинг", "лимиты Groq, бывает многословна"),
     "DeepSeek V3 · DeepSeek": (2, 3, "cheap", "код и объяснение чужого кода за копейки", "нужен ключ DeepSeek"),
     "Qwen3 Coder · OpenRouter (бесплатно)": (1, 2, "free", "попробовать кодовую модель бесплатно", "очереди и лимиты OpenRouter"),
@@ -3440,6 +3455,33 @@ AI_SPECS: dict[str, tuple[int, int, str, str, str]] = {
     "Edge TTS · голоса Microsoft": (3, 2, "free", "озвучка (.озвучь), много языков", "интонации роботизированные"),
 }
 _PRICE = {"free": "🆓 бесплатно", "cheap": "💲 дёшево", "paid": "💲💲 платно"}
+
+
+ais_health: dict[str, tuple[float, dict[int, str]]] = {}     # раздел -> (когда проверяли, {номер: ok/bad/auth})
+
+
+def ais_status(sec: str, i: int) -> str | None:
+    t, res = ais_health.get(sec, (0.0, {}))
+    if time.time() - t > PROBE_TTL:
+        return None
+    return res.get(i)
+
+
+async def ais_check(sec: str) -> None:
+    """Пробный запрос к каждой доступной модели раздела: ловит снятые с сервиса (410/404)."""
+    sc = AI_SECTIONS.get(sec)
+    if not sc or sc["kind"] != "text":
+        return
+    res: dict[int, str] = {}
+    sem = asyncio.Semaphore(4)
+    async with aiohttp.ClientSession() as sess:
+        async def one(i: int, it: tuple) -> None:
+            if ais_lock(sec, it):
+                return
+            async with sem:
+                res[i] = await probe_model(sess, AI_PROVIDERS[it[0]], it[0], it[1])
+        await asyncio.gather(*(one(i, it) for i, it in enumerate(sc["items"])))
+    ais_health[sec] = (time.time(), res)
 
 
 def ais_lock(sec: str, it: tuple) -> str | None:
@@ -3516,8 +3558,13 @@ def ais_view(sec: str) -> tuple[str, InlineKeyboardMarkup]:
     for i, it in enumerate(sc["items"]):
         lock = ais_lock(sec, it)
         cur = ais_current(sec, it)
-        mark = "✅ " if cur else ("🔒 " if lock else "")
+        st = ais_status(sec, i)
+        mark = "✅ " if cur else ("🔒 " if lock else ("❌ " if st in ("bad", "auth") else ("🟢 " if st == "ok" else "")))
         text += f"\n{mark}<b>{html_escape(it[2])}</b>\n{html_escape(it[3])}"
+        if st == "bad":
+            text += "\n❌ <i>не отвечает или снята у сервиса</i>"
+        elif st == "auth":
+            text += "\n❌ <i>ключ не принят сервисом</i>"
         sp = AI_SPECS.get(f"{sec}|{it[2]}") or AI_SPECS.get(it[2])
         if sp:
             q_icon = "🧠" if sc["kind"] == "text" else "⭐"
@@ -3535,8 +3582,9 @@ def ais_view(sec: str) -> tuple[str, InlineKeyboardMarkup]:
     elif sc["kind"] == "media":
         rows.append([btn("♻️ Вернуть по умолчанию", f"adm:aicr:{sec}")])
     if sc["kind"] == "text":
-        text += ("\nℹ️ Список — подсказка. Если модель не отвечает, нажми «🧪 Проверить текущий» "
-                 "в меню ИИ или выбери другую.")
+        rows.append([btn("🔄 Проверить доступность", f"adm:aicc:{sec}")])
+        text += ("\n🟢 отвечает · ❌ не работает. Сервисы снимают модели без предупреждения, "
+                 "поэтому нажми «Проверить доступность».")
     rows.append([btn("⬅️ К разделам", "adm:aic")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3549,6 +3597,8 @@ def ais_pick(sec: str, idx: int) -> str:
     lock = ais_lock(sec, it)
     if lock:
         return f"Недоступно: {lock}"
+    if ais_status(sec, idx) in ("bad", "auth"):
+        return "Эта модель сейчас не отвечает, выбери другую"
     if sc["kind"] == "text":
         if sc["scope"] == "code":
             set_ai_task("code", it[0], it[1])
@@ -3987,7 +4037,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
-               "aic", "aics", "aicp", "aicr"):
+               "aic", "aics", "aicp", "aicr", "aicc"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -4292,6 +4342,12 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     elif act == "aicp":
         idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
         notice = ais_pick(arg, idx)
+        await show(ais_view(arg))
+
+    elif act == "aicc":
+        await cq.answer("Проверяю модели, до минуты…")
+        answered = True
+        await ais_check(arg)
         await show(ais_view(arg))
 
     elif act == "aicr":
