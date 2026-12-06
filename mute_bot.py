@@ -191,10 +191,10 @@ AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
 # Какие ИИ можно выбрать в админ-панели (все — в формате OpenAI). Показываются только те,
 # для которых задан ключ. "main" — твой текущий AI_API_URL/AI_API_KEY/AI_MODEL (по умолчанию Groq).
 # Opus Proxy (opus.abhibots.com) — Claude Opus через OpenAI-совместимый прокси. Ключ создаётся в кабинете
-# (раздел «API keys» → «Create key»). Точный адрес и имя модели смотри в разделе «Resources» кабинета
-# и при необходимости задай переменными OPUS_API_URL / OPUS_MODEL.
+# (раздел «API keys» → «Create key», ключ вида ak-…). Адрес — по документации opus.abhibots.com/docs.
+# Точное имя модели смотри: curl https://opus.abhibots.com/v1/models -H "x-api-key: ak-…" и задай OPUS_MODEL.
 OPUS_API_URL = os.getenv("OPUS_API_URL", "https://opus.abhibots.com/v1/chat/completions")
-OPUS_MODEL = os.getenv("OPUS_MODEL", "claude-opus-4-5")
+OPUS_MODEL = os.getenv("OPUS_MODEL", "claude-opus-5-5")
 
 AI_PROVIDERS: dict[str, dict] = {
     "main": {"label": "⚡ " + os.getenv("AI_PROVIDER_LABEL", "Groq"), "env": "AI_API_KEY",
@@ -240,6 +240,14 @@ AI_PROVIDERS: dict[str, dict] = {
              "key": os.getenv("OPUS_API_KEY"),
              "model": OPUS_MODEL},
 }
+def auth_headers(cfg: dict) -> dict:
+    """Заголовки авторизации: Bearer для всех; Opus Proxy ждёт ещё и x-api-key."""
+    h = {"Authorization": f"Bearer {cfg['key']}"}
+    if cfg.get("env") == "OPUS_API_KEY":
+        h["x-api-key"] = cfg["key"]
+    return h
+
+
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
 # Расшифровка голосовых (.текст) — Whisper через тот же ключ Groq
@@ -622,7 +630,7 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
     }
     if pid == "gemini":                      # ключи AQ. работают только через родной API Gemini
         return await ask_gemini(cfg, messages, system, uid, timeout)
-    headers = {"Authorization": f"Bearer {cfg['key']}"}
+    headers = auth_headers(cfg)
     url = cfg["url"]
     data = None
     try:
@@ -3052,7 +3060,7 @@ async def fetch_model_ids() -> tuple[list[str], str | None]:
         headers = {"x-goog-api-key": cfg["key"]}
     else:
         url = cfg["url"].rsplit("/chat/completions", 1)[0] + "/models"
-        headers = {"Authorization": f"Bearer {cfg['key']}"}
+        headers = auth_headers(cfg)
     try:
         async with aiohttp.ClientSession() as sess:
             async with sess.get(url, headers=headers,
@@ -3104,7 +3112,7 @@ async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: s
                         "generationConfig": {"maxOutputTokens": 16}}
             else:
                 url = cfg["url"]
-                headers = {"Authorization": f"Bearer {cfg['key']}"}
+                headers = auth_headers(cfg)
                 body = {"model": model, "messages": [{"role": "user", "content": "ok"}],
                         token_field: 16}
             async with sess.post(url, json=body, headers=headers,
