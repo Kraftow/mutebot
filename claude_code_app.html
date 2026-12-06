@@ -264,7 +264,7 @@ $('#bf').onclick=()=>{const fl=[];M.forEach((m,mi)=>{if(m.r==='a'&&!m.e){let n=0
   $('#sheet').innerHTML='<h3>Файлы сессии</h3>'+(fl.length?fl.map(f=>`<div class=fi><span>${esc(f[0])}</span><span>${f[1]} · ${f[2]} стр.</span></div>`).join(''):'<p style="color:var(--mu)">Пока пусто — файлы появятся после первого ответа.</p>');
   $('#drawer').classList.add('on')};
 $('#drawer').onclick=e=>{if(e.target.id==='drawer')e.target.classList.remove('on')};
-$('#buy').onclick=()=>show('me');
+$('#buy').onclick=()=>INITERR?init():show('me');
 
 const IC={plug:'<path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/>',spark:'<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',code:'<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>',brush:'<path d="M4 20c3 0 5-1 5-3.5A2.5 2.5 0 0 0 6.5 14C4.5 14 4 16 4 20zM9 14l9-9a2.1 2.1 0 0 1 3 3l-9 9"/>',mute:'<path d="M4 10v4h4l5 4V6L8 10zM17 9l5 6M22 9l-5 6"/>',dice:'<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 9h.01M15 9h.01M9 15h.01M15 15h.01M12 12h.01"/>',search:'<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',list:'<path d="M5 7h14M5 12h14M5 17h9"/>',gem:'<path d="M6 4h12l4 6-10 11L2 10zM2 10h20M9 4l3 6 3-6M12 21l-3-11M12 21l3-11"/>',user:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',bot:'<rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',shield:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>'};
 const sv=(k,c)=>`<svg class="${c||''}" viewBox="0 0 24 24">${IC[k]}</svg>`;
@@ -304,7 +304,7 @@ const bar=(v,m,c)=>`<div class=br><i style="width:${m?Math.min(100,v*100/m):0}%;
 async function me(){
   const el=$('#me');el.innerHTML='<p class=note>Загружаю…</p>';let d;
   try{d=await api('profile')}catch(e){d={ok:false}}
-  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить профиль. Открой приложение кнопкой в боте.</p>';return}
+  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить профиль'+(d.error?': '+esc(d.error):'')+'. Открой приложение кнопкой в боте.</p><button class="ghost g2" style="width:100%" data-retry>Повторить</button>';return}
   const pl={admin:['Админ','Без лимитов','#7a5cff','#4326b8'],premium:['Premium','до '+d.until+' · осталось '+d.days_left+' дн.','#f0b84a','#b9741c'],free:['Бесплатный',d.free_limit?d.free_limit+' запросов ИИ в день':'Без лимита','#6b7a90','#38465a']}[d.plan];
   let h=`<div class=pc style="background:linear-gradient(135deg,${pl[2]},${pl[3]})">${sv('gem','bg')}<small>Твой тариф</small><h2>${pl[0]}</h2><p>${pl[1]}</p></div>
   <div class=box2><div class=rw><span>Запросов сегодня</span><b>${d.req}${d.free_limit?' / '+d.free_limit:''}</b></div>${d.free_limit?bar(d.req,d.free_limit):''}
@@ -317,7 +317,7 @@ async function me(){
   if(d.ref_link)h+=`<h3 class=sh>Пригласи друга</h3><div class=box2><p style="margin:0 0 8px">За каждого друга, купившего Premium, ты получаешь <b>${d.ref_days} дн.</b> бесплатно. Приглашено: <b>${d.invited}</b></p><div class=lk>${esc(d.ref_link)}</div><div class=two><button class=ghost data-k="${esc(d.ref_link)}">Копировать</button><button class="ghost g2" data-sh="${esc(d.ref_link)}">Поделиться</button></div></div>`;
   el.innerHTML=h}
 $('#me').addEventListener('click',async e=>{
-  const bd=e.target.closest('[data-d]'),tr=e.target.closest('[data-t2]');
+  if(e.target.closest('[data-retry]'))return me();const bd=e.target.closest('[data-d]'),tr=e.target.closest('[data-t2]');
   if(bd){hap();const r=await api('invoice',{days:+bd.dataset.d});if(!r.ok||!r.url)return toast(r.error||'Не удалось создать счёт');
     if(!tg||!tg.openInvoice)return toast('Оплата доступна только в Telegram');
     tg.openInvoice(r.url,s=>{if(s==='paid'){toast('Premium включён 🎉');setTimeout(()=>{me();init()},1500)}else if(s==='failed')toast('Оплата не прошла')});return}
@@ -444,7 +444,7 @@ async function st(){
   if(SSUB==='admin')return adminView();
   const el=$('#st');if(!S)el.innerHTML='<p class=note>Загружаю…</p>';let d;
   try{d=await api('settings')}catch(e){d={ok:false}}
-  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить настройки. Открой приложение кнопкой в боте.</p>';return}
+  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить настройки'+(d.error?': '+esc(d.error):'')+'. Открой приложение кнопкой в боте.</p>';return}
   S=d;AM=d.afk.on?d.afk.mode:AM;drawSt()}
 function drawSt(){
   const d=S,a=d.afk,lock='<p class=note style="margin:0">Доступно с Premium. Оформить можно во вкладке «Профиль».</p>';
@@ -750,6 +750,10 @@ $('#sheet').addEventListener('click',async e=>{
   if(e.target.closest('[data-dl]')&&EFILE){const r=await eapi('rm',{path:EFILE});toast(r.ok?'Удалено':r.error||'Не удалось');if(r.ok){$('#drawer').classList.remove('on');eFiles();eStatus()}}});
 
 /* ===== v2: тема · файлы · шаблоны · история · просмотр ===== */
+let INITERR='';
+function lockText(){const h=$('#lock h2'),p=$('#lock p'),b=$('#buy');
+  if(INITERR){h.textContent='Не удалось подключиться';p.textContent=INITERR;b.textContent='Повторить'}
+  else{h.textContent='Claude Code — для Premium';p.textContent='Пиши код, правь баги и получай готовые файлы прямо в чат. Оформи подписку во вкладке «Профиль».';b.textContent='Оформить Premium'}}
 let FL=[],VW=null,TQ='',TED=null,HQ='',HR=null;
 const xOf=m=>m.fa?m.fa.map(a=>'\n\nФайл '+a.n+':\n```\n'+a.c.slice(0,30000)+'\n```').join(''):(m.x||'');
 async function copyTxt(t){try{await navigator.clipboard.writeText(t)}catch(_){const x=document.createElement('textarea');x.value=t;document.body.append(x);x.select();try{document.execCommand('copy')}catch(__){}x.remove()}}
@@ -859,6 +863,6 @@ $('#sheet').addEventListener('input',e=>{
 $('#sheet').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='hrn'){e.preventDefault();const ok=document.querySelector('[data-hok]');if(ok)ok.click()}});
 $('#bh').onclick=sess;$('#tp').onclick=tpl;
 
-guide();show('guide');async function init(){try{const d=await api('init');ADM=!!d.admin;ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=d.model||'авто';$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
+guide();show('guide');async function init(){try{const d=await api('init');INITERR=d.ok===false?(d.error||'сервер не ответил'):'';ADM=!!d.admin;ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=INITERR?'ошибка':(d.model||'авто');lockText();$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
 render();init();
 </script></body></html>
