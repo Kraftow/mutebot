@@ -404,6 +404,8 @@ def load_db() -> dict:
 def save_db() -> None:
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(muted, f)
+    with contextlib.suppress(Exception):
+        schedule_usage_backup()
 
 
 muted: dict[str, list[int]] = load_db()   # business_connection_id -> [chat_id, ...]
@@ -424,6 +426,8 @@ def load_users() -> dict:
 def save_users() -> None:
     with open(USERS_FILE, "w", encoding="utf-8") as f:
         json.dump({k: sorted(v) for k, v in known_users.items()}, f)
+    with contextlib.suppress(Exception):
+        schedule_usage_backup()
 
 
 known_users: dict[str, set[int]] = load_users()   # chat — писали боту, conn — подключили бота
@@ -2053,6 +2057,10 @@ def _read_json(path: str, default):
 def _write_json(path: str, data) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    g = globals()      # эти данные тоже копируем в Telegram — на Render диск стирается при перезапуске
+    if path in (g.get("RESTR_FILE"), g.get("INFO_FILE"), g.get("ADMINS_FILE"), "ex_admins.json", g.get("AFK_FILE")):
+        with contextlib.suppress(Exception):
+            schedule_usage_backup()
 
 
 restrictions: dict[str, list[str]] = _read_json(RESTR_FILE, {})
@@ -2363,6 +2371,9 @@ async def backup_usage() -> None:
     if chat is None:
         return
     state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage, "premium": premium,
+             "known_users": {k: sorted(v) for k, v in known_users.items()}, "users_info": users_info,
+             "restrictions": restrictions, "sub_admins": sub_admins, "ex_admins": sorted(ex_admins),
+             "afk": afk, "muted": muted,
              "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
     raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
     doc = BufferedInputFile(raw, "bot_state.json")
@@ -2422,6 +2433,34 @@ async def restore_usage() -> None:
             ai_choice.update(data["ai_choice"])
             _write_json(AI_CHOICE_FILE, ai_choice)
             print("Выбор ИИ восстановлен из Telegram:", ai_choice.get("id"))
+        ku = data.get("known_users")
+        if isinstance(ku, dict):                     # пользователи не удаляются — просто добавляем недостающих
+            before = len(all_user_ids())
+            for k in ("chat", "conn", "owners"):
+                known_users[k].update(int(x) for x in ku.get(k, []))
+            if len(all_user_ids()) != before:
+                save_users()
+                print("Список пользователей восстановлен из Telegram:", len(all_user_ids()))
+        ui = data.get("users_info")
+        if isinstance(ui, dict):
+            miss = {k: v for k, v in ui.items() if k not in users_info}
+            if miss:
+                users_info.update(miss)
+                with open(INFO_FILE, "w", encoding="utf-8") as f:
+                    json.dump(users_info, f, ensure_ascii=False)
+        for name, store, fname in (("restrictions", restrictions, RESTR_FILE),
+                                   ("sub_admins", sub_admins, ADMINS_FILE), ("afk", afk, AFK_FILE),
+                                   ("muted", muted, DB_FILE)):
+            if not store and isinstance(data.get(name), dict) and data[name]:
+                store.update(data[name])
+                with open(fname, "w", encoding="utf-8") as f:
+                    json.dump(store, f, ensure_ascii=False)
+                print("Восстановлено из Telegram:", name)
+        if not ex_admins and isinstance(data.get("ex_admins"), list):
+            ex_admins.update(int(x) for x in data["ex_admins"])
+        for _k in sub_admins:
+            if _k.isdigit():
+                ex_admins.add(int(_k))
         if not msg_cache:
             for conn, chat_id, mid, v in data.get("msg_cache", []):
                 msg_cache[(conn, chat_id, mid)] = v
@@ -6214,7 +6253,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                 prompt = {
                     "ppa": "➕ Отправь <code>дни цена</code> нового тарифа (цена в Stars), например <code>14 180</code>.",
                     "ppt": f"🎁 Пробный период сейчас: {PREMIUM_TRIAL_DAYS} дн.\nОтправь число дней (0 — выключить).",
-                    "ppf": f"🤝 Бонус за друга сейчас: {REF_DAYS} дн. (каждому).\nОтправь число дней (0 — выключить).",
+                    "ppf": f"🤝 Бонус за друга сейчас: {REF_DAYS} дн. (пригласившему, когда друг купил Premium).\nОтправь число дней (0 — выключить).",
                 }[act]
             await edit_panel(cq, prompt, cancel_kb())
 
@@ -6824,7 +6863,7 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         "• 🌍 <code>.перевод</code> — перевод сообщений собеседника и твоих\n"
         "• 🎭 <code>.тон дерзко</code> — переписывает твоё сообщение в нужном тоне\n"
         "• 🧠 Память ИИ: /remember — ИИ знает факты о тебе, в том числе когда пишет за тебя (<code>.ии</code>)\n"
-        + (f"• 🤝 Приглашай друзей: +{REF_DAYS} дн. каждому — /ref\n" if REF_DAYS > 0 else "")
+        + (f"• 🤝 Приглашай друзей: +{REF_DAYS} дн. бесплатно за каждого, кто купит Premium — /ref\n" if REF_DAYS > 0 else "")
         + "• 🎟 Промокоды — /promo КОД · 🔔 напоминание о продлении\n\n"
         "Оплата — Telegram Stars ⭐")
     rows = [[btn(f"⭐ {d} дн. — {st} Stars", f"pr:buy:{d}")] for d, st in PREMIUM_PLANS]
@@ -7007,6 +7046,7 @@ async def on_paid(m: Message) -> None:
     if days <= 0:
         return
     until = add_premium_days(uid, days, "stars")
+    await ref_reward(uid)
     p = prem()
     p["payments"].append({"uid": uid, "stars": sp.total_amount, "days": days, "ts": time.time(),
                           "charge": sp.telegram_payment_charge_id})
@@ -7073,7 +7113,7 @@ async def premium_admin_view() -> tuple[str, InlineKeyboardMarkup]:
 # FREE_DAILY_REQUESTS — сколько запросов к ИИ в день у бесплатных (0 = без лимита). Premium и админы — без лимита.
 FREE_DAILY_REQUESTS = int(os.getenv("FREE_DAILY_REQUESTS", "30") or 0)
 PREMIUM_HISTORY_MULT = 3                      # Premium помнит в 3 раза больше сообщений
-REF_DAYS = int(os.getenv("REF_DAYS", "3") or 0)       # дней Premium за приглашённого (обоим)
+REF_DAYS = int(os.getenv("REF_DAYS", "7") or 0)       # дней Premium пригласившему, когда приглашённый купил Premium
 REF_MAX = int(os.getenv("REF_MAX", "10") or 10)       # сколько приглашений засчитываем одному человеку
 PERSONA_MAX = 500
 
@@ -7127,7 +7167,7 @@ def pricing_view() -> tuple[str, InlineKeyboardMarkup]:
     text = ("💰 <b>Цены и сроки Premium</b>\n\n<b>Тарифы</b> (срок → цена в Telegram Stars):\n"
             + "\n".join(f"{i}. {d} дн. — <b>{st}⭐</b>" for i, (d, st) in enumerate(PREMIUM_PLANS, 1))
             + f"\n\n🎁 Пробный период: <b>{PREMIUM_TRIAL_DAYS} дн.</b>{off if PREMIUM_TRIAL_DAYS <= 0 else ''}"
-            + f"\n🤝 Бонус за приглашённого друга: <b>{REF_DAYS} дн.</b>{off if REF_DAYS <= 0 else ''}"
+            + f"\n🤝 Бонус пригласившему, когда друг купил Premium: <b>{REF_DAYS} дн.</b>{off if REF_DAYS <= 0 else ''}"
             + "\n\nИзменения действуют сразу: меню Premium, реклама и новые счета берут новые значения. "
               "Счета, выставленные по старой цене, оплатить уже не получится — человек откроет /premium заново.")
     rows = [[btn(f"✏️ {d} дн. — {st}⭐", f"adm:ppe:{i}"), btn("🗑", f"adm:ppd:{i}")]
@@ -7177,7 +7217,7 @@ def free_limit_error(uid: int | None) -> str | None:
 
 
 async def ref_credit(m: Message) -> None:
-    """/start ref<ID> — бонусные дни Premium пригласившему и приглашённому."""
+    """/start ref<ID> — запоминаем, кто кого пригласил (бонус — после покупки, см. ref_reward)."""
     parts = (m.text or "").split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else ""
     if REF_DAYS <= 0 or not arg.startswith("ref") or not arg[3:].isdigit():
@@ -7193,10 +7233,23 @@ async def ref_credit(m: Message) -> None:
     if sum(1 for v in refs.values() if v == inviter) >= REF_MAX:
         return
     refs[str(invitee)] = inviter
-    u1 = add_premium_days(invitee, REF_DAYS, "ref")
-    u2 = add_premium_days(inviter, REF_DAYS, "ref")
-    await _dm(invitee, "🎁 Ты пришёл по приглашению — подарок!\n" + grant_text(REF_DAYS, u1))
-    await _dm(inviter, f"🎉 По твоей ссылке пришёл {html_escape(user_name(invitee))}.\n" + grant_text(REF_DAYS, u2))
+    _save_premium()          # дни пригласившему начислятся, когда приглашённый купит Premium (ref_reward)
+
+
+
+async def ref_reward(invitee: int) -> None:
+    """Приглашённый оплатил Premium — пригласивший получает REF_DAYS дней (один раз за человека)."""
+    p = prem()
+    inviter = p.setdefault("refs", {}).get(str(invitee))
+    paid = p.setdefault("ref_paid", [])
+    if REF_DAYS <= 0 or not inviter or invitee in paid:
+        return
+    if sum(1 for v in paid if p["refs"].get(str(v)) == inviter) >= REF_MAX:
+        return
+    paid.append(invitee)
+    until = add_premium_days(inviter, REF_DAYS, "ref")
+    await _dm(inviter, f"🎉 {html_escape(user_name(invitee))} купил Premium по твоей ссылке — тебе подарок!\n"
+                       + grant_text(REF_DAYS, until))
 
 
 @dp.message(Command("ref"), F.chat.type == "private")
@@ -7206,11 +7259,15 @@ async def on_ref(m: Message) -> None:
         await m.answer("Реферальная программа сейчас выключена.")
         return
     name = (await bot.me()).username
-    n = sum(1 for v in prem().setdefault("refs", {}).values() if v == uid)
+    refs_ = prem().setdefault("refs", {})
+    n = sum(1 for v in refs_.values() if v == uid)
+    bought = sum(1 for x in prem().setdefault("ref_paid", []) if refs_.get(str(x)) == uid)
     await m.answer(
-        f"🤝 <b>Пригласи друга — получите по {REF_DAYS} дн. Premium каждый</b>\n\n"
+        f"🤝 <b>Пригласи друга — получи {REF_DAYS} дн. Premium бесплатно</b>\n"
+        "Бонус приходит, когда приглашённый купит любой тариф Premium.\n\n"
         f"Твоя ссылка:\nhttps://t.me/{name}?start=ref{uid}\n\n"
-        f"Приглашено: <b>{n}</b> из {REF_MAX} (бонус засчитывается за новых людей).", parse_mode="HTML")
+        f"Приглашено: <b>{n}</b> · купили Premium: <b>{bought}</b> из {REF_MAX} (бонус даётся за новых людей).",
+        parse_mode="HTML")
 
 
 @dp.message(Command("usage"), F.chat.type == "private")
