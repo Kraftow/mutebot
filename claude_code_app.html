@@ -292,6 +292,7 @@ let CAT=null;
 function guide(){
   const g=$('#guide'),c=CATS.find(x=>x.id===CAT),bg=c=>`style="background:linear-gradient(135deg,${c[0]},${c[1]})"`;
   g.scrollTop=0;
+  if(c&&c.id==='conn')botName();
   if(c){g.innerHTML=`<button class=back data-b>‹ Все разделы</button><div class=dh ${bg(c.c)}>${sv(c.i,'bg')}<div class=ic>${sv(c.i)}</div><h2>${c.t}</h2><p>${c.d}</p></div>`
    +(c.steps?c.steps.map((s,i)=>`<div class=st><div class=sn>${sv(s[0])}</div><div><b>${i+1}. ${s[1]}</b><small>${s[2]}</small></div></div>`).join('')+'<p class=note>Нужен Telegram Premium: подключение ботов — функция Telegram Business. Команды с точкой пиши сам в личных чатах — собеседник их не увидит.</p>'+(c.id==='conn'?'<div class=two style="margin:10px 0"><button class="ghost g2" data-bot=copy>📋 Скопировать ссылку</button><button class=ghost data-bot=open>🤖 Профиль бота</button></div><p class=note>Ссылку или @имя бота вставь в поиск на шаге 3. Профиль откроет бота, чтобы его сразу найти.</p>':''):'')
    +(c.cmds||[]).map(x=>`<button class=cmd data-k="${esc(x[0])}"><code>${esc(x[0])}</code><span>${x[1]}</span></button>`).join('')
@@ -311,12 +312,21 @@ function guide(){
   <h3 class=sh>Все разделы</h3>
   <div class="grid sm">${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`;
   homeStat();homeLoad()}
-async function botLink(act){
+let BOTU='';
+async function botName(){
+  if(BOTU)return BOTU;
   let u=HOME&&HOME.p&&HOME.p.bot;
   if(!u){try{const p=await api('profile');if(p&&p.ok){HOME={ts:Date.now(),p};u=p.bot}}catch(_){}}
-  if(!u)return toast('Не удалось получить имя бота');
+  return BOTU=u||''}
+async function botLink(act){
+  /* имя бота подгружается заранее (botName() в guide), чтобы открыть ссылку сразу по нажатию, без await */
+  const u=BOTU||await botName();
+  if(!u)return toast('Не удалось получить имя бота: обнови mute_bot.py на сервере');
   const url='https://t.me/'+u;
-  if(act==='open'){tg?tg.openTelegramLink(url):window.open(url);return}
+  if(act==='open'){
+    try{if(tg&&tg.openTelegramLink)tg.openTelegramLink(url);else window.open(url,'_blank')}
+    catch(_){try{window.open(url,'_blank')}catch(__){}}
+    return}
   await copyTxt(url);toast('Ссылка скопирована: @'+u)}
 /* первая страница: статус тарифа и подключения (один запрос profile, кэш 30 с) */
 let HOME=null,HBUSY=false,BT='';
