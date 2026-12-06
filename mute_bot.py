@@ -78,8 +78,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, MessageEntity,
-                           ReplyKeyboardMarkup, ReplyKeyboardRemove)
+from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, LabeledPrice, MessageEntity,
+                           PreCheckoutQuery, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from aiogram.types import (ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
                            InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InputTextMessageContent)
 
@@ -237,7 +237,7 @@ AI_PROVIDERS: dict[str, dict] = {
                   "url": "https://openrouter.ai/api/v1/chat/completions",
                   "key": os.getenv("OPENROUTER_API_KEY"),
                   "model": os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4-flash:free")}),
-    "opus": {"label": "🎼 Opus Proxy (только админы)", "env": "OPUS_API_KEY",
+    "opus": {"label": "🎼 Opus Proxy (Premium и админы)", "env": "OPUS_API_KEY",
              "url": OPUS_API_URL,
              "key": os.getenv("OPUS_API_KEY"),
              "model": OPUS_MODEL},
@@ -366,6 +366,8 @@ HELP_TEXT = (
     ".объясни ответом на сообщение — объяснение придёт в чат с ботом\n"
     ".исправь — исправить ошибки в твоём последнем сообщении\n"
     ".курс — курсы валют и крипты\n"
+    "/premium — подписка: все модели, /model, /persona, /usage, /ref, /promo\n"
+    "/ads — включить/выключить рекламу Premium\n"
     "@бот в любом чате — фото, гифки и ИИ (инлайн-режим)\n"
     ".хелп — этот список"
 )
@@ -375,9 +377,9 @@ dp = Dispatcher()
 
 spam_tasks: dict[tuple[str, int], asyncio.Task] = {}
 history: dict[tuple[str, int], deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
-chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
+chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY * 3))   # Premium помнит больше
 CODE_HISTORY = 30                                       # режим /code помнит больше сообщений
-code_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=CODE_HISTORY))
+code_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=CODE_HISTORY * 3))
 code_mode: set[int] = set()                             # чаты, где включён режим кода (в памяти)
 owners: dict[str, int] = {}   # business_connection_id -> id владельца аккаунта
 
@@ -668,14 +670,33 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
         print("Модель для задачи", task, "недоступна, возвращаю общий ИИ:", ans[:160])
         set_ai_task(task, None)
         ans = await _ask_ai_once(messages, system, uid, timeout, None)
+    if (ans.startswith("⚠️") and uid and has_full_ai(uid) and not _skip_pick.get()
+            and (user_ai_pick(uid) or ai_for(task)[0] == "opus")):
+        # Premium: выбранная модель не ответила (ошибка, лимит, очередь) — автоматически берём общий ИИ
+        print("Запасной ИИ для", uid, ":", ans[:120])
+        tok = _skip_pick.set(True)
+        try:
+            ans2 = await _ask_ai_once(messages, system, uid, timeout, None)
+        finally:
+            _skip_pick.reset(tok)
+        if not ans2.startswith("⚠️"):
+            return ans2
     return ans
 
 
 async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None,
                        timeout: int = 90, task: str | None = None) -> str:
     pid, cfg = ai_for(task)                  # выбранный в админ-панели ИИ (для кода может быть свой)
-    if pid == "opus" and not (uid and is_panel_admin(uid)):
-        # Opus Proxy — только для админов и главных админов; остальным отвечает основной ИИ
+    limit_err = free_limit_error(uid)        # дневной лимит бесплатной версии
+    if limit_err:
+        return limit_err
+    pick = None if _skip_pick.get() else user_ai_pick(uid)   # личный выбор админа / подписчика Premium (/model)
+    if pick:
+        pid = pick[0]
+        cfg = dict(AI_PROVIDERS[pid])
+        cfg["model"] = pick[1]
+    if pid == "opus" and (_skip_pick.get() or not (uid and has_full_ai(uid))):
+        # Opus Proxy — для админов, главных админов и Premium; остальным отвечает основной ИИ
         pid = "main"
         cfg = dict(AI_PROVIDERS["main"])
         chosen = (ai_choice.get("models") or {}).get("main")
@@ -683,6 +704,11 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
             cfg["model"] = chosen
     if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
+    if pid == "opus" and uid and not is_panel_admin(uid):      # личный лимит Claude для подписчиков
+        opus_roll_window()
+        if opus_state()["by_user"].get(str(uid), {}).get("tokens", 0) >= PREMIUM_OPUS_CAP:
+            return ("⚠️ Твой лимит Claude Opus на этот период исчерпан "
+                    f"({opus_left_text(opus_state())}). Выбери другую модель: /model")
     ai_model_used.set(cfg["model"])
     payload = {
         "model": cfg["model"],
@@ -2274,7 +2300,7 @@ async def opus_view(viewer: int) -> tuple[str, InlineKeyboardMarkup]:
     cfg = AI_PROVIDERS["opus"]
     text = (f"🎼 <b>Токены Claude (Opus Proxy)</b>\n"
             f"Ключ: {'✅ задан' if cfg['key'] else '❌ нет OPUS_API_KEY'} · модель <code>{html_escape(cfg['model'])}</code>\n"
-            f"🔒 Доступен только админам и главным админам\n\n"
+            f"🔒 Доступен админам и подписчикам Premium (личный лимит {fmt_tokens(PREMIUM_OPUS_CAP)})\n\n"
             f"<code>{bar}</code> <b>{pct:.0f}%</b>\n"
             f"Потрачено: <b>{fmt_tokens(used)}</b> из <b>{fmt_tokens(limit)}</b>\n"
             f"Запросов в окне: <b>{st['req']}</b>\n"
@@ -2323,7 +2349,7 @@ async def backup_usage() -> None:
     chat = _backup_chat()
     if chat is None:
         return
-    state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage,
+    state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage, "premium": premium,
              "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
     raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
     doc = BufferedInputFile(raw, "bot_state.json")
@@ -2370,6 +2396,10 @@ async def restore_usage() -> None:
             ai_usage.update(data["ai_usage"])
             _write_json(AI_USAGE_FILE, ai_usage)
             print("Учёт токенов восстановлен из Telegram")
+        if not premium and isinstance(data.get("premium"), dict):
+            premium.update(data["premium"])
+            _write_json(PREMIUM_FILE, premium)
+            print("Подписки Premium восстановлены из Telegram")
         if not opus_usage and isinstance(data.get("opus_usage"), dict):
             opus_usage.update(data["opus_usage"])
             _write_json(OPUS_USAGE_FILE, opus_usage)
@@ -3178,8 +3208,15 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         first.append(KeyboardButton(
             text=CODE_FILE_BTN + _FILE_BTN_LABEL[code_file_mode.get(uid, "auto")]))
     rows = [first]
+    second = [KeyboardButton(text=PREMIUM_BTN), KeyboardButton(text=BTN_TUT)]
     if is_panel_admin(uid):
-        rows.append([KeyboardButton(text=ADMIN_BTN)])
+        second.append(KeyboardButton(text=ADMIN_BTN))
+    rows.append(second)
+    if has_full_ai(uid):                         # меню Premium: лимит Claude, провайдеры и т.д.
+        rows.append([KeyboardButton(text=BTN_OPUS), KeyboardButton(text=BTN_PROV)])
+        rows.append([KeyboardButton(text=BTN_PERSONA), KeyboardButton(text=BTN_USAGE)])
+        if REF_DAYS > 0:
+            rows.append([KeyboardButton(text=BTN_REF)])
     kb_shown.add(uid)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
@@ -3223,6 +3260,758 @@ async def on_code_file_button(m: Message) -> None:
     await cycle_code_file_mode(m)
 
 
+# ---------- 🎨 Графика: обучение по подключению и баннер Premium (рисуется Pillow, без файлов-картинок) ----------
+# Шрифт с кириллицей: ui_font.ttf / ui_font_bold.ttf рядом с ботом, либо DejaVu Sans / Liberation Sans /
+# Arial в системе (или пути в UI_FONT и UI_FONT_BOLD). Нет шрифта — бот шлёт текстовую версию.
+_UI_FONTS_REG = ["ui_font.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf",
+                 "Arial.ttf", "arial.ttf"]
+_UI_FONTS_BOLD = ["ui_font_bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                  "NotoSans-Bold.ttf", "Arialbd.ttf", "arialbd.ttf"]
+_UI_DIRS = _FONT_DIRS + ["/usr/share/fonts/truetype/noto", "/usr/share/fonts/noto",
+                         "/usr/share/fonts/opentype/noto", "/usr/share/fonts/TTF"]
+
+
+def _ui_font_path(bold: bool) -> str | None:
+    env = os.getenv("UI_FONT_BOLD" if bold else "UI_FONT")
+    if env and os.path.exists(env):
+        return env
+    for name in (_UI_FONTS_BOLD if bold else _UI_FONTS_REG):
+        for d in _UI_DIRS:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                return p
+    return find_font(bold) or find_font(not bold)
+
+
+def gfx_ready() -> bool:
+    try:
+        import PIL  # noqa: F401
+    except Exception:
+        return False
+    return bool(_ui_font_path(False))
+
+
+WHITE = (255, 255, 255)
+INK = (28, 33, 41)
+GREY = (125, 133, 145)
+BLUE = (42, 140, 232)
+GOLD = (255, 196, 40)
+
+
+class _Cv:
+    """Холст: рисуем в 2× и уменьшаем — линии и скругления получаются гладкими. Координаты — в обычных пикселях."""
+    S = 2
+
+    def __init__(self, w: int, h: int, c1: tuple, c2: tuple):
+        from PIL import Image, ImageDraw
+        self.w, self.h = w, h
+        S = self.S
+        self.img = Image.new("RGB", (w * S, h * S), c1)
+        base = ImageDraw.Draw(self.img)
+        for y in range(h * S):
+            t = y / max(1, h * S - 1)
+            base.line([(0, y), (w * S, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)))
+        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self._fonts: dict = {}
+
+    def _s(self, v):
+        return [round(x * self.S) for x in v]
+
+    def font(self, size: int, bold: bool = False):
+        from PIL import ImageFont
+        key = (size, bold)
+        if key not in self._fonts:
+            self._fonts[key] = ImageFont.truetype(_ui_font_path(bold), size * self.S)
+        return self._fonts[key]
+
+    def tw(self, s: str, size: int, bold: bool = False) -> float:
+        return self.font(size, bold).getlength(s) / self.S
+
+    def rr(self, box, r, fill=None, outline=None, w=0):
+        self.d.rounded_rectangle(self._s(box), radius=r * self.S, fill=fill, outline=outline, width=w * self.S)
+
+    def circle(self, c, r, fill=None, outline=None, w=0):
+        x, y = c
+        self.d.ellipse(self._s((x - r, y - r, x + r, y + r)), fill=fill, outline=outline, width=w * self.S)
+
+    def poly(self, pts, fill=None, outline=None):
+        self.d.polygon([tuple(self._s(p)) for p in pts], fill=fill, outline=outline)
+
+    def line(self, pts, fill, w=3):
+        self.d.line([tuple(self._s(p)) for p in pts], fill=fill, width=w * self.S, joint="curve")
+
+    def arc(self, box, a0, a1, fill, w=3):
+        self.d.arc(self._s(box), a0, a1, fill=fill, width=w * self.S)
+
+    def text(self, xy, s, size, fill=INK, bold=False, anchor="lm"):
+        self.d.text(self._s(xy), s, font=self.font(size, bold), fill=fill, anchor=anchor)
+
+    def wrap(self, s: str, size: int, bold: bool, max_w: int) -> list[str]:
+        lines, cur = [], ""
+        for word in s.split():
+            test = (cur + " " + word).strip()
+            if cur and self.tw(test, size, bold) > max_w:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = test
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def para(self, xy, s, size, fill, bold=False, max_w=900, lh=None, anchor="lm"):
+        lh = lh or int(size * 1.3)
+        x, y = xy
+        for i, ln in enumerate(self.wrap(s, size, bold, max_w)):
+            self.text((x, y + i * lh), ln, size, fill, bold, anchor)
+        return len(self.wrap(s, size, bold, max_w))
+
+    def shadow(self, box, r, blur=26, dy=14, alpha=110):
+        from PIL import Image, ImageDraw, ImageFilter
+        S, pad = self.S, blur * 3
+        x0, y0, x1, y1 = box
+        ox, oy = int(x0 - pad), int(y0 - pad)
+        lw, lh = int(x1 - x0 + pad * 2), int(y1 - y0 + pad * 2)
+        layer = Image.new("RGBA", (lw * S, lh * S), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).rounded_rectangle(
+            [pad * S, (pad + dy) * S, (pad + x1 - x0) * S, (pad + dy + y1 - y0) * S],
+            radius=r * S, fill=(5, 10, 30, alpha))
+        layer = layer.filter(ImageFilter.GaussianBlur(blur * S / 2))
+        self.img.paste(layer, (ox * S, oy * S), layer)
+
+    def pill(self, cx, cy, s, size, fg, bg, bold=True, padx=34, h=None):
+        w = self.tw(s, size, bold) + padx * 2
+        h = h or size + 30
+        self.rr((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), h / 2, bg)
+        self.text((cx, cy), s, size, fg, bold, "mm")
+
+    def star(self, cx, cy, r, fill):
+        import math
+        pts = []
+        for i in range(10):
+            a = -math.pi / 2 + i * math.pi / 5
+            rr_ = r if i % 2 == 0 else r * 0.45
+            pts.append((cx + rr_ * math.cos(a), cy + rr_ * math.sin(a)))
+        self.poly(pts, fill)
+
+    def done(self) -> bytes:
+        from PIL import Image
+        out = self.img.resize((self.w, self.h), Image.LANCZOS)
+        buf = io.BytesIO()
+        out.save(buf, "PNG", optimize=True)
+        return buf.getvalue()
+
+
+def _glyph(cv: _Cv, kind: str, cx: float, cy: float, col=WHITE) -> None:
+    """Мелкие значки в цветных квадратиках (рисуем фигурами — эмодзи шрифт не умеет)."""
+    if kind == "person":
+        cv.circle((cx, cy - 7), 8, col)
+        cv.d.pieslice(cv._s((cx - 15, cy + 2, cx + 15, cy + 32)), 180, 360, fill=col)
+    elif kind == "robot":
+        cv.rr((cx - 15, cy - 9, cx + 15, cy + 15), 6, col)
+        cv.line([(cx, cy - 9), (cx, cy - 17)], col, 3)
+        cv.circle((cx, cy - 19), 3, col)
+        cv.circle((cx - 6, cy + 2), 3, (60, 60, 80))
+        cv.circle((cx + 6, cy + 2), 3, (60, 60, 80))
+    elif kind == "check":
+        cv.line([(cx - 12, cy), (cx - 3, cy + 10), (cx + 14, cy - 10)], col, 5)
+    elif kind == "chat":
+        cv.rr((cx - 15, cy - 12, cx + 15, cy + 8), 7, col)
+        cv.poly([(cx - 8, cy + 6), (cx - 12, cy + 16), (cx + 2, cy + 6)], col)
+    else:
+        cv.circle((cx, cy), 10, outline=col, w=4)
+
+
+def _tap(cv: _Cv, x: float, y: float) -> None:
+    """Кружочки «нажми сюда»."""
+    for r, a in ((54, 40), (38, 70), (24, 120)):
+        cv.circle((x, y), r, (255, 196, 40, a))
+    cv.circle((x, y), 12, (255, 255, 255, 245), outline=(255, 160, 0), w=3)
+
+
+def _slide_frame(cv: _Cv, label: str, title: str, hint: str) -> None:
+    cv.circle((960, 90), 260, fill=(255, 255, 255, 16))
+    cv.circle((70, 1260), 300, fill=(255, 255, 255, 12))
+    cv.text((64, 78), label, 28, (160, 200, 255), True)
+    n = cv.para((64, 146), title, 60, WHITE, True, max_w=950, lh=70)
+    cv.pill(540, 1290, hint, 30, (20, 40, 90), (255, 255, 255, 235), True, padx=36, h=64)
+
+
+SCR = (60, 290, 1020, 1228)           # «экран телефона»
+
+
+def _screen(cv: _Cv, title: str) -> int:
+    x0, y0, x1, y1 = SCR
+    cv.shadow(SCR, 52)
+    cv.rr(SCR, 52, (242, 244, 247))
+    cv.d.rounded_rectangle(cv._s((x0, y0, x1, y0 + 100)), radius=52 * cv.S, fill=WHITE)
+    cv.d.rectangle(cv._s((x0, y0 + 60, x1, y0 + 100)), fill=WHITE)
+    cv.line([(x0 + 52, y0 + 34), (x0 + 36, y0 + 50), (x0 + 52, y0 + 66)], BLUE, 5)
+    cv.text(((x0 + x1) / 2, y0 + 50), title, 34, INK, True, "mm")
+    cv.line([(x0, y0 + 100), (x1, y0 + 100)], (225, 229, 235), 2)
+    return y0 + 100
+
+
+def _row(cv: _Cv, y: int, label: str, color=(150, 160, 175), glyph="ring", value: str = "",
+         hl: bool = False, chev: bool = True, h: int = 100, sub: str = "") -> int:
+    x0, x1 = SCR[0], SCR[2]
+    if hl:
+        cv.rr((x0 + 14, y + 4, x1 - 14, y + h - 4), 26, (255, 246, 214), (255, 170, 0), 5)
+    else:
+        cv.d.rectangle(cv._s((x0, y, x1, y + h)), fill=WHITE)
+        cv.line([(x0 + 112, y + h), (x1, y + h)], (232, 235, 240), 2)
+    cv.rr((x0 + 34, y + h / 2 - 29, x0 + 92, y + h / 2 + 29), 15, color)
+    _glyph(cv, glyph, x0 + 63, y + h / 2)
+    if sub:
+        cv.text((x0 + 118, y + h / 2 - 15), label, 32, INK, hl, "lm")
+        cv.text((x0 + 118, y + h / 2 + 21), sub, 25, GREY, False, "lm")
+    else:
+        cv.text((x0 + 118, y + h / 2), label, 32, INK, hl, "lm")
+    if value:
+        cv.text((x1 - 80, y + h / 2), value, 28, GREY, False, "rm")
+    if chev:
+        cv.line([(x1 - 58, y + h / 2 - 12), (x1 - 44, y + h / 2), (x1 - 58, y + h / 2 + 12)], (190, 196, 206), 4)
+    if hl:
+        _tap(cv, x1 - 150, y + h / 2)
+    return y + h
+
+
+def _section(cv: _Cv, y: int, s: str, h: int = 70) -> int:
+    cv.text((SCR[0] + 38, y + h - 20), s, 24, GREY, True, "lm")
+    return y + h
+
+
+def _toggle(cv: _Cv, x: float, y: float, on: bool) -> None:
+    cv.rr((x - 40, y - 22, x + 40, y + 22), 22, (52, 199, 89) if on else (200, 205, 212))
+    cv.circle((x + 18 if on else x - 18, y), 18, WHITE)
+
+
+def make_tutorial_slide(i: int, username: str, botname: str) -> bytes:
+    uname = "@" + username
+    bg = ((14, 26, 66), (38, 98, 200))
+    cv = _Cv(1080, 1350, *bg)
+    if i == 0:
+        _slide_frame(cv, "ОБУЧЕНИЕ · 1 МИНУТА", "Как подключить бота", "Листай кнопками ниже ▸")
+        steps = [("Открой Настройки", "Telegram → Настройки → Мой профиль"),
+                 ("Автоматизация чатов", "Раздел для чат-ботов (Telegram Business)"),
+                 ("Выбери меня", f"Найди {uname} и нажми на бота"),
+                 ("Разреши доступ", "Отвечать и удалять сообщения")]
+        y = 292
+        cv.shadow((60, y, 1020, y + 4 * 172 + 3 * 22), 40)
+        for n, (t, s) in enumerate(steps, 1):
+            cv.rr((60, y, 1020, y + 172), 40, WHITE)
+            cv.circle((148, y + 86), 44, BLUE)
+            cv.text((148, y + 86), str(n), 48, WHITE, True, "mm")
+            cv.text((222, y + 64), t, 40, INK, True, "lm")
+            cv.para((222, y + 118), s, 28, GREY, False, max_w=760)
+            y += 194
+        cv.rr((60, y + 8, 1020, y + 140), 36, (255, 246, 214), (255, 190, 40), 3)
+        cv.circle((120, y + 74), 26, (255, 170, 0))
+        cv.text((120, y + 74), "i", 34, WHITE, True, "mm")
+        cv.para((170, y + 52), "Нужен Telegram Premium: подключение ботов — функция Telegram Business.",
+                27, (110, 70, 0), False, max_w=820, lh=36)
+    elif i == 1:
+        _slide_frame(cv, "ШАГ 1 ИЗ 4", "Открой Настройки → Мой профиль", "Нажми «Мой профиль»")
+        y = _screen(cv, "Настройки")
+        cv.rr((SCR[0], y, SCR[2], y + 210), 0, WHITE)
+        cv.circle((SCR[0] + 120, y + 105), 62, (90, 160, 235))
+        cv.text((SCR[0] + 120, y + 105), "Я", 62, WHITE, True, "mm")
+        cv.text((SCR[0] + 220, y + 80), "Твоё имя", 40, INK, True, "lm")
+        cv.text((SCR[0] + 220, y + 130), "в сети", 28, GREY, False, "lm")
+        y += 232
+        y = _row(cv, y, "Мой профиль", (46, 144, 232), "person", hl=True)
+        y += 24
+        for lbl, col in (("Уведомления", (238, 90, 80)), ("Конфиденциальность", (150, 160, 175)),
+                         ("Папки с чатами", (70, 170, 230)), ("Данные и память", (60, 190, 110))):
+            y = _row(cv, y, lbl, col)
+    elif i == 2:
+        _slide_frame(cv, "ШАГ 2 ИЗ 4", "Найди «Автоматизация чатов»", "Нажми «Автоматизация чатов»")
+        y = _screen(cv, "Мой профиль")
+        y += 22
+        y = _row(cv, y, "Изменить имя", (150, 160, 175), value="Твоё имя")
+        y = _row(cv, y, "О себе", (150, 160, 175))
+        y = _section(cv, y + 10, "TELEGRAM BUSINESS")
+        y = _row(cv, y, "Часы работы", (240, 160, 50))
+        y = _row(cv, y, "Быстрые ответы", (60, 190, 110))
+        y = _row(cv, y, "Автоматизация чатов", (46, 144, 232), "robot", hl=True, sub="чат-боты помогают в личных диалогах")
+    elif i == 3:
+        _slide_frame(cv, "ШАГ 3 ИЗ 4", "Выбери меня", "Введи имя бота и нажми на него")
+        y = _screen(cv, "Автоматизация чатов")
+        cv.para((SCR[0] + 40, y + 70), "Добавь бота, который будет работать в твоих личных чатах.",
+                30, GREY, False, max_w=870, lh=40)
+        y += 150
+        cv.rr((SCR[0] + 30, y, SCR[2] - 30, y + 86), 43, (228, 232, 238))
+        cv.circle((SCR[0] + 90, y + 41), 14, outline=GREY, w=4)
+        cv.line([(SCR[0] + 100, y + 51), (SCR[0] + 112, y + 63)], GREY, 4)
+        cv.text((SCR[0] + 135, y + 43), uname, 34, INK, False, "lm")
+        y += 120
+        cv.d.rectangle(cv._s((SCR[0], y, SCR[2], y + 130)), fill=WHITE)
+        cv.rr((SCR[0] + 14, y + 4, SCR[2] - 14, y + 126), 30, (255, 246, 214), (255, 170, 0), 5)
+        cv.circle((SCR[0] + 92, y + 65), 46, (46, 144, 232))
+        _glyph(cv, "robot", SCR[0] + 92, y + 66)
+        cv.text((SCR[0] + 160, y + 46), botname[:26], 34, INK, True, "lm")
+        cv.text((SCR[0] + 160, y + 90), f"{uname} · бот", 27, GREY, False, "lm")
+        _tap(cv, SCR[2] - 120, y + 65)
+    elif i == 4:
+        _slide_frame(cv, "ШАГ 4 ИЗ 4", "Разреши доступ", "Включи «Удалять сообщения»")
+        y = _screen(cv, botname[:22])
+        y = _section(cv, y + 8, "ЧАТЫ, ДОСТУПНЫЕ БОТУ")
+        y = _row(cv, y, "Все личные чаты", (60, 190, 110), "chat", chev=False)
+        y = _section(cv, y + 6, "ЧТО МОЖЕТ ДЕЛАТЬ БОТ")
+        for lbl, on, hl in (("Отвечать на сообщения", True, False), ("Отмечать прочитанными", True, False),
+                            ("Удалять сообщения", True, True)):
+            y0 = y
+            if hl:
+                cv.rr((SCR[0] + 14, y0 + 4, SCR[2] - 14, y0 + 126), 26, (255, 246, 214), (255, 170, 0), 5)
+            else:
+                cv.d.rectangle(cv._s((SCR[0], y0, SCR[2], y0 + 130)), fill=WHITE)
+                cv.line([(SCR[0] + 40, y0 + 130), (SCR[2], y0 + 130)], (232, 235, 240), 2)
+            cv.text((SCR[0] + 44, y0 + (50 if hl else 65)), lbl, 33, INK, hl, "lm")
+            if hl:
+                cv.text((SCR[0] + 44, y0 + 92), "нужно для .мут и сохранения удалённых", 24, (200, 70, 50), False, "lm")
+            _toggle(cv, SCR[2] - 100, y0 + 65, on)
+            y += 130
+        cv.para((SCR[0] + 40, y + 60), "Включай всё, что хочешь, чтобы команды работали полностью.",
+                27, GREY, False, max_w=870, lh=36)
+    else:
+        _slide_frame(cv, "ГОТОВО", "Пиши команды в любом личном чате", "Все команды: /start → «Все команды списком»")
+        y = _screen(cv, "Друг")
+        cv.d.rounded_rectangle(cv._s((SCR[0], y, SCR[2], SCR[3])), radius=52 * cv.S, fill=(214, 228, 240),
+                               corners=(False, False, True, True))
+
+        def bubble(side: str, s: str, yy: int, fill, fg) -> int:
+            w = min(700, cv.tw(s, 32) + 64)
+            x1 = SCR[2] - 36 if side == "r" else SCR[0] + 36 + w
+            x0 = x1 - w
+            cv.rr((x0, yy, x1, yy + 76), 30, fill)
+            cv.text((x0 + 32, yy + 38), s, 32, fg, False, "lm")
+            return yy + 96
+        y += 36
+        y = bubble("l", "Привет! Ты тут?", y, WHITE, INK)
+        y = bubble("r", ".ии вежливо откажи", y, BLUE, WHITE)
+        y = bubble("r", "Спасибо, но я пас — удачи!", y, (60, 160, 240), WHITE)
+        y = bubble("r", ".рисуй кот в космосе", y, BLUE, WHITE)
+        # «картинка»
+        bx0, by0, bx1, by1 = SCR[2] - 36 - 420, y, SCR[2] - 36, y + 250
+        cv.rr((bx0, by0, bx1, by1), 28, (24, 30, 80))
+        for sx, sy in ((50, 40), (150, 80), (340, 50), (380, 190), (90, 200), (250, 30)):
+            cv.circle((bx0 + sx, by0 + sy), 4, (255, 255, 255, 230))
+        cv.circle((bx0 + 250, by0 + 135), 62, (255, 160, 90))
+        cv.circle((bx0 + 232, by0 + 118), 62, (255, 190, 120, 120))
+        cv.line([(bx0 + 160, by0 + 160), (bx0 + 350, by0 + 100)], (200, 220, 255, 200), 5)
+        cv.text((bx0 + 20, by1 - 24), "кот в космосе", 24, (230, 235, 255), False, "lm")
+        y = by1 + 40
+        cv.pill(540, y + 20, "Пользователь замучен после .мут", 27, WHITE, (70, 100, 130, 200), False, 28, 52)
+    return cv.done()
+
+
+def make_premium_banner() -> bytes:
+    cv = _Cv(1280, 720, (36, 12, 92), (128, 38, 170))
+    cv.circle((1180, 80), 300, fill=(255, 255, 255, 14))
+    cv.circle((120, 700), 260, fill=(255, 196, 40, 22))
+    cx, cy = 260, 360
+    cv.circle((cx, cy), 230, fill=(120, 200, 255, 36))
+    cv.circle((cx, cy), 170, fill=(120, 200, 255, 40))
+    crown = [(cx - 150, cy - 50), (cx - 90, cy - 125), (cx + 90, cy - 125), (cx + 150, cy - 50)]
+    apex = (cx, cy + 175)
+    cv.poly(crown + [apex], (96, 205, 255))
+    cv.poly([crown[0], crown[1], (cx - 40, cy - 50)], (170, 235, 255))
+    cv.poly([crown[1], crown[2], (cx + 40, cy - 50), (cx - 40, cy - 50)], (210, 248, 255))
+    cv.poly([crown[2], crown[3], (cx + 40, cy - 50)], (130, 215, 255))
+    cv.poly([crown[0], (cx - 40, cy - 50), apex], (60, 160, 235))
+    cv.poly([(cx - 40, cy - 50), (cx + 40, cy - 50), apex], (110, 195, 250))
+    cv.poly([(cx + 40, cy - 50), crown[3], apex], (46, 130, 215))
+    cv.line(crown + [apex, crown[0]], (255, 255, 255, 200), 4)
+    cv.line([(cx - 40, cy - 50), apex, (cx + 40, cy - 50)], (255, 255, 255, 140), 3)
+    cv.line([crown[0], crown[3]], (255, 255, 255, 140), 3)
+    for sx, sy, r in ((150, 150, 16), (470, 210, 12), (440, 560, 14), (120, 560, 10)):
+        cv.star(sx, sy, r, (255, 255, 255, 220))
+    cv.text((520, 140), "ПОДПИСКА", 34, (255, 215, 120), True, "lm")
+    cv.text((516, 235), "PREMIUM", 126, GOLD, True, "lm")
+    cv.text((520, 330), "Claude Opus и все модели ИИ", 36, WHITE, True, "lm")
+    x = 520
+    for s in ("Без лимитов", "Выбор модели", "Свой стиль"):
+        w = cv.tw(s, 26, True) + 44
+        cv.rr((x, 392, x + w, 448), 28, (255, 255, 255, 40), (255, 255, 255, 120), 2)
+        cv.text((x + w / 2, 420), s, 26, WHITE, True, "mm")
+        x += w + 14
+    lowest = min(st for _, st in PREMIUM_PLANS)
+    cv.rr((520, 520, 980, 620), 50, GOLD)
+    cv.star(580, 570, 26, (150, 90, 0))
+    cv.text((632, 570), f"от {lowest} Stars", 46, (60, 35, 0), True, "lm")
+    return cv.done()
+
+
+# ---------- 💎 Кнопки меню Premium, обучение с картинками, реклама подписки ----------
+# Переменные: PROMO_ENABLED=1 (0 — выключить рекламу), PROMO_HOURS="12,19" (часы показа по ADMIN_TZ, 2 раза в день),
+# PROMO_ALL=0 (1 — слать и тем, у кого Premium уже есть), PROMO_OPTOUT=1 (кнопка «не показывать рекламу»).
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.types import InputMediaPhoto
+
+BTN_OPUS = "🎼 Лимит Claude"
+BTN_PROV = "🧠 Провайдеры"
+BTN_PERSONA = "🎭 Характер ИИ"
+BTN_USAGE = "📈 Мой расход"
+BTN_REF = "🤝 Пригласить друзей"
+BTN_TUT = "📖 Обучение"
+PREM_MENU_BTNS = {BTN_OPUS, BTN_PROV, BTN_PERSONA, BTN_USAGE, BTN_REF}
+
+PROMO_ENABLED = os.getenv("PROMO_ENABLED", "1") == "1"
+PROMO_HOURS = sorted({int(x) for x in os.getenv("PROMO_HOURS", "12,19").replace(" ", "").split(",")
+                      if x.isdigit() and 0 <= int(x) < 24}) or [12, 19]
+PROMO_ALL = os.getenv("PROMO_ALL", "0") == "1"
+PROMO_OPTOUT = os.getenv("PROMO_OPTOUT", "1") == "1"
+PROMO_LATE_HOURS = 3          # опоздали с рассылкой больше чем на столько часов (бот спал) — пропускаем её
+
+
+def _bar(used: float, total: float, n: int = 12) -> str:
+    frac = min(1.0, used / total) if total > 0 else 0.0
+    f = round(n * frac)
+    return "▰" * f + "▱" * (n - f) + f" {round(frac * 100)}%"
+
+
+def opus_limit_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    opus_roll_window()
+    st = opus_state()
+    text = "🎼 <b>Лимит Claude</b>\n\n"
+    if not AI_PROVIDERS.get("opus", {}).get("key"):
+        text += "⚠️ Claude Opus сейчас не подключён у бота.\n\n"
+    if is_panel_admin(uid):
+        text += (f"Общий лимит окна:\n{_bar(st['used'], st['limit'])}\n"
+                 f"{fmt_tokens(st['used'])} / {fmt_tokens(st['limit'])} токенов · запросов: {st['req']}\n")
+    else:
+        mine = st["by_user"].get(str(uid), {}).get("tokens", 0)
+        text += (f"Твой лимит:\n{_bar(mine, PREMIUM_OPUS_CAP)}\n"
+                 f"{fmt_tokens(mine)} / {fmt_tokens(PREMIUM_OPUS_CAP)} токенов\n")
+        if mine >= PREMIUM_OPUS_CAP:
+            text += "\n🚫 Личный лимит исчерпан — Claude ответит снова после сброса. Пока отвечают другие модели.\n"
+        if st["used"] >= st["limit"]:
+            text += "\n⚠️ Общий лимит Claude на этот период закончился — подожди сброса.\n"
+    text += f"\n⏳ {opus_left_text(st)}\n\nВыбрать Claude: «🧠 Выбрать модель» → Opus."
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🧠 Выбрать модель", "pr:model"), btn("🔄 Обновить", "px:opus")]])
+    return text, kb
+
+
+def providers_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    pick = user_ai_pick(uid)
+    lines = [f"✅ {html_escape(cfg['label'])}" for cfg in AI_PROVIDERS.values() if cfg["key"]]
+    cur = (f"{html_escape(AI_PROVIDERS[pick[0]]['label'])} · <code>{html_escape(pick[1])}</code>"
+           if pick else "как у бота (общий выбор)")
+    text = ("🧠 <b>Провайдеры ИИ</b>\n\n" + ("\n".join(lines) or "Пока нет подключённых провайдеров") +
+            f"\n\nТвой выбор: {cur}\n\nСвоя модель по ID: <code>/model провайдер модель</code>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🧠 Выбрать модель", "pr:model")], [btn("♻️ Как у бота", "pm:reset")]])
+    return text, kb
+
+
+@dp.message(F.chat.type == "private", F.text.in_(PREM_MENU_BTNS | {BTN_TUT}))
+async def on_prem_menu_btn(m: Message) -> None:
+    uid, t = m.from_user.id, m.text
+    admin_wait.pop(uid, None)
+    if t == BTN_TUT:
+        await send_tutorial(m.chat.id)
+        return
+    if not has_full_ai(uid):                      # подписка кончилась, а кнопки у человека остались
+        text, kb = premium_view(uid)
+        await m.answer("🔒 Эта кнопка — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
+        await m.answer("⌨️ Меню обновлено", reply_markup=main_kb(uid))
+        return
+    if t == BTN_USAGE:
+        await on_usage(m)
+        return
+    if t == BTN_REF:
+        await on_ref(m)
+        return
+    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: providers_view, BTN_PERSONA: persona_view}[t](uid)
+    await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "px:opus")
+async def on_opus_refresh(cq: CallbackQuery) -> None:
+    if cq.message is None or not has_full_ai(cq.from_user.id):
+        await cq.answer("Нужен Premium", show_alert=True)
+        return
+    await edit_panel(cq, *opus_limit_view(cq.from_user.id))
+    await cq.answer("Обновлено")
+
+
+async def _send_kb(uid: int, text: str) -> None:
+    await _dm(uid, text, main_kb(uid))
+
+
+def kb_refresh_soon(uid: int, text: str) -> None:
+    """Премиум включился или закончился — присылаем обновлённые кнопки внизу."""
+    try:
+        asyncio.get_running_loop().create_task(_send_kb(uid, text))
+    except RuntimeError:
+        pass
+
+
+# ----- обучение по подключению (картинки рисуются кодом) -----
+TUT_COUNT = 6
+_tut_bytes: dict[tuple[int, str], bytes] = {}
+_tut_fid: dict[tuple[int, str], str] = {}
+
+
+def tut_caption(i: int, uname: str) -> str:
+    return [
+        "📖 <b>Как подключить бота</b>\nЛистай кнопками ниже 👇",
+        "Шаг 1 из 4 · Настройки → Мой профиль",
+        "Шаг 2 из 4 · «Автоматизация чатов»",
+        f"Шаг 3 из 4 · найди @{uname} и выбери его",
+        "Шаг 4 из 4 · разреши отвечать и удалять сообщения",
+        "✅ <b>Готово!</b> Пиши команды в любом личном чате. Все команды — /start",
+    ][i]
+
+
+def tut_kb(i: int) -> InlineKeyboardMarkup:
+    nav = []
+    if i > 0:
+        nav.append(btn("◀️ Назад", f"tut:{i - 1}"))
+    if i < TUT_COUNT - 1:
+        nav.append(btn("Дальше ▶️", f"tut:{i + 1}"))
+    rows = [nav]
+    if i == TUT_COUNT - 1:
+        rows.append([btn("💎 Что даёт Premium", "ad:view")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _tut_file(i: int, uname: str, name: str):
+    key = (i, uname)
+    if key in _tut_fid:
+        return _tut_fid[key]
+    if key not in _tut_bytes:
+        _tut_bytes[key] = await asyncio.to_thread(make_tutorial_slide, i, uname, name)
+    return BufferedInputFile(_tut_bytes[key], filename=f"tutorial{i}.png")
+
+
+def _tut_remember(i: int, uname: str, msg) -> None:
+    if isinstance(msg, Message) and msg.photo:
+        _tut_fid[(i, uname)] = msg.photo[-1].file_id
+        _tut_bytes.pop((i, uname), None)
+
+
+async def send_tutorial(chat_id: int, i: int = 0) -> None:
+    me = await bot.me()
+    uname = me.username or "bot"
+    if gfx_ready():
+        try:
+            msg = await bot.send_photo(chat_id, await _tut_file(i, uname, me.full_name),
+                                       caption=tut_caption(i, uname), reply_markup=tut_kb(i), parse_mode="HTML")
+            _tut_remember(i, uname, msg)
+            return
+        except Exception as e:
+            print("Обучение: не удалось отправить картинку:", e)
+    await bot.send_message(chat_id, START_SECTIONS["connect"][1], parse_mode="HTML")   # нет шрифта/Pillow — текстом
+
+
+@dp.callback_query(F.data.startswith("tut:"))
+async def on_tut_cb(cq: CallbackQuery) -> None:
+    arg = cq.data.split(":", 1)[1]
+    if cq.message is None or not arg.isdigit():
+        await cq.answer()
+        return
+    i = max(0, min(int(arg), TUT_COUNT - 1))
+    if not cq.message.photo:                       # нажали в меню /start — присылаем обучение новым сообщением
+        await send_tutorial(cq.message.chat.id, i)
+        await cq.answer()
+        return
+    me = await bot.me()
+    uname = me.username or "bot"
+    try:
+        res = await bot.edit_message_media(
+            InputMediaPhoto(media=await _tut_file(i, uname, me.full_name), caption=tut_caption(i, uname),
+                            parse_mode="HTML"),
+            chat_id=cq.message.chat.id, message_id=cq.message.message_id, reply_markup=tut_kb(i))
+        _tut_remember(i, uname, res)
+    except TelegramBadRequest:
+        pass
+    await cq.answer()
+
+
+# ----- реклама Premium -----
+_ad_cache: dict = {"bytes": None, "fid": None}
+
+
+def promo_state() -> dict:
+    p = premium.setdefault("promo", {})
+    for k, v in (("done", []), ("optout", []), ("blocked", []), ("n", 0), ("sent", 0)):
+        p.setdefault(k, v)
+    return p
+
+
+def ad_text(variant: int) -> str:
+    plans = " · ".join(f"{d} дн. — <b>{st}⭐</b>" for d, st in PREMIUM_PLANS)
+    free = (f"Сейчас бесплатно — {FREE_DAILY_REQUESTS} запросов ИИ в день. " if FREE_DAILY_REQUESTS > 0 else "")
+    body = [
+        ("💎 <b>Premium: Claude Opus и все модели ИИ</b>\n\n"
+         "• 🧠 Gemini, GPT, DeepSeek, Llama — выбираешь сам\n"
+         "• 🎼 Claude Opus с личным лимитом\n"
+         "• ♾ Без дневного лимита запросов\n"
+         "• 🧵 Память диалога в 3 раза длиннее"),
+        ("♾ <b>Хватит считать запросы!</b>\n\n" + free +
+         "С Premium лимита нет, а ещё открываются все провайдеры и Claude Opus. "
+         "Внизу появятся кнопки: лимит Claude, провайдеры, характер ИИ."),
+        ("🎭 <b>ИИ, который отвечает как тебе удобно</b>\n\n"
+         "Свой характер ИИ (учитель, друг, редактор — или твой текст), выбор любой модели, "
+         "Claude Opus и запасная модель, если основная не ответила."),
+    ][variant % 3]
+    return body + f"\n\n💰 {plans}\nОплата — Telegram Stars ⭐"
+
+
+def ad_kb(uid: int, optout_btn: bool = True) -> InlineKeyboardMarkup:
+    rows = [[btn(f"⭐ {d} дн. — {st} Stars", f"pr:buy:{d}")] for d, st in PREMIUM_PLANS]
+    if PREMIUM_TRIAL_DAYS > 0 and uid not in prem()["trial_used"] and not has_full_ai(uid):
+        rows.append([btn(f"🎁 Попробовать бесплатно ({PREMIUM_TRIAL_DAYS} дн.)", "pr:trial")])
+    rows.append([btn("💎 Подробнее", "ad:view")])
+    if PROMO_OPTOUT and optout_btn:
+        rows.append([btn("🔕 Не показывать рекламу", "ad:off")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_ad(uid: int, variant: int = 0, optout_btn: bool = True) -> bool:
+    text, kb = ad_text(variant), ad_kb(uid, optout_btn)
+    for attempt in range(2):
+        photo = _ad_cache["fid"]
+        if not photo and gfx_ready():
+            if _ad_cache["bytes"] is None:
+                try:
+                    _ad_cache["bytes"] = await asyncio.to_thread(make_premium_banner)
+                except Exception as e:
+                    print("Реклама: не удалось нарисовать баннер:", e)
+                    _ad_cache["bytes"] = b""
+            if _ad_cache["bytes"]:
+                photo = BufferedInputFile(_ad_cache["bytes"], filename="premium.png")
+        try:
+            if photo:
+                msg = await bot.send_photo(uid, photo, caption=text, reply_markup=kb, parse_mode="HTML")
+                if not _ad_cache["fid"] and msg.photo:
+                    _ad_cache["fid"] = msg.photo[-1].file_id
+            else:
+                await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:               # заблокировал бота — больше не пишем
+            p = promo_state()
+            if uid not in p["blocked"]:
+                p["blocked"].append(uid)
+            return False
+        except TelegramBadRequest as e:
+            if _ad_cache["fid"]:                     # file_id устарел — зальём картинку заново
+                _ad_cache["fid"] = None
+            else:
+                print("Реклама: ошибка отправки", uid, e)
+                return False
+        except Exception as e:
+            print("Реклама: ошибка отправки", uid, e)
+            return False
+    return False
+
+
+def promo_recipients() -> list[int]:
+    if "all" in restrictions.get("global", []):       # тех. режим
+        return []
+    p = promo_state()
+    skip = set(p["optout"]) | set(p["blocked"])
+    out = []
+    for uid in all_user_ids():
+        if uid <= 0 or uid in skip or is_panel_admin(uid) or "all" in restrictions.get(str(uid), []):
+            continue
+        if is_premium(uid) and not PROMO_ALL:
+            continue
+        out.append(uid)
+    return sorted(out)
+
+
+async def send_promo_round() -> None:
+    p = promo_state()
+    variant = p["n"] % 3
+    p["n"] += 1
+    ids = promo_recipients()
+    ok = 0
+    for uid in ids:
+        if await send_ad(uid, variant):
+            ok += 1
+        await asyncio.sleep(BC_DELAY)
+    p["sent"] += ok
+    p["last"] = {"ts": time.time(), "ok": ok, "total": len(ids)}
+    _save_premium()
+    print(f"Реклама Premium: доставлено {ok} из {len(ids)}")
+
+
+async def promo_scheduler() -> None:
+    """Дважды в день (PROMO_HOURS) шлёт рекламу Premium. Слот помечается выполненным до рассылки,
+    поэтому перезапуск бота не приводит к повторам."""
+    if not PROMO_ENABLED:
+        return
+    await asyncio.sleep(30)
+    while True:
+        try:
+            now = datetime.now(ADMIN_TZ)
+            p = promo_state()
+            for h in PROMO_HOURS:
+                slot = f"{now:%Y-%m-%d}:{h:02d}"
+                if now.hour >= h and slot not in p["done"]:
+                    p["done"].append(slot)
+                    del p["done"][:-30]
+                    _save_premium()
+                    if now.hour - h < PROMO_LATE_HOURS:
+                        await send_promo_round()
+        except Exception as e:
+            print("Реклама Premium: ошибка планировщика:", e)
+        await asyncio.sleep(60)
+
+
+def promo_unblock(uid: int) -> None:
+    p = promo_state()
+    if uid in p["blocked"]:
+        p["blocked"].remove(uid)
+
+
+@dp.callback_query(F.data.startswith("ad:"))
+async def on_ad_cb(cq: CallbackQuery) -> None:
+    uid, act = cq.from_user.id, cq.data.split(":", 1)[1]
+    if act == "view":
+        text, kb = premium_view(uid)
+        await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
+        await cq.answer()
+    elif act == "off":
+        p = promo_state()
+        if uid not in p["optout"]:
+            p["optout"].append(uid)
+            _save_premium()
+        if cq.message is not None:
+            with contextlib.suppress(Exception):
+                await cq.message.edit_reply_markup(reply_markup=ad_kb(uid, False))
+        await cq.answer("🔕 Больше не буду присылать рекламу. Вернуть: /ads", show_alert=True)
+    else:
+        await cq.answer()
+
+
+@dp.message(Command("ads"), F.chat.type == "private")
+async def on_ads_cmd(m: Message) -> None:
+    p, uid = promo_state(), m.from_user.id
+    if uid in p["optout"]:
+        p["optout"].remove(uid)
+        await m.answer("🔔 Хорошо, рассказы про Premium снова включены.")
+    else:
+        p["optout"].append(uid)
+        await m.answer("🔕 Рекламу Premium выключил. Включить обратно: /ads")
+    _save_premium()
+
+
+@dp.message(Command("adtest"), F.chat.type == "private")
+async def on_adtest(m: Message, command: CommandObject) -> None:
+    if not is_panel_admin(m.from_user.id):
+        return
+    arg = (command.args or "").strip()
+    await send_ad(m.from_user.id, int(arg) if arg.isdigit() else 0)
+    await m.answer(f"Тест рекламы. Рассылка: {', '.join(f'{h}:00' for h in PROMO_HOURS)} "
+                   f"({'включена' if PROMO_ENABLED else 'выключена'}), получателей сейчас: {len(promo_recipients())}.")
+
+
 def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("❌ Отмена", "adm:cancel")]])
 
@@ -3248,6 +4037,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     items.append((None, "🎼 Токены Claude", "adm:ox"))
     if is_main(uid):
         items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
+        items.append((None, "💎 Premium", "adm:pa"))
         items.append((None, "🛡 Админы", "adm:ads"))
     vis = [btn(t, d) for perm, t, d in items if perm is None or has_perm(uid, perm)]
     if not vis:
@@ -4443,6 +5233,7 @@ START_ORDER = ["connect", "chat", "ai", "inline", "code", "create", "mute", "fun
 def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     btns = [btn(START_SECTIONS[k][0], f"st:{k}") for k in START_ORDER]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.insert(0, [btn("📖 Обучение с картинками: как подключить", "tut:0")])
     rows.append([btn("📋 Все команды списком", "st:all")])
     if is_panel_admin(uid):
         rows.append([btn("🛠 Админ-панель", "adm:menu")])
@@ -4450,7 +5241,10 @@ def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 def start_section(sec: str, uid: int) -> tuple[str, InlineKeyboardMarkup]:
-    back = InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ В меню", "st:menu")]])
+    back_rows = [[btn("⬅️ В меню", "st:menu")]]
+    if sec == "connect":
+        back_rows.insert(0, [btn("🖼 Обучение с картинками", "tut:0")])
+    back = InlineKeyboardMarkup(inline_keyboard=back_rows)
     if sec == "all":
         return html_escape(HELP_TEXT), back
     if sec in START_SECTIONS:
@@ -4513,7 +5307,7 @@ async def on_admin_input(m: Message) -> None:
     mode = admin_wait.pop(admin_id)
     kind = mode[0]
     need = {"find": "users", "msg": "msg", "bc": "bc", "cert": "joke"}.get(kind)
-    if (kind in ("addadm", "oxl", "oxu", "oxs") and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
+    if (kind in ("addadm", "oxl", "oxu", "oxs", "prg", "prx", "prc") and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
         await m.answer("⛔ Нет доступа к этому разделу")
         return
 
@@ -4540,6 +5334,40 @@ async def on_admin_input(m: Message) -> None:
             rows.append([btn("⬅️ В меню", "adm:menu")])
             await m.answer(f"🔎 Найдено: {len(found)}",
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    elif kind in ("prg", "prx", "prc"):
+        parts_ = m.text.split()
+
+        def _who(token: str) -> int | None:
+            if token.lstrip("-").isdigit():
+                return int(token)
+            found_ = [u for u in search_users(token) if u > 0]
+            return found_[0] if found_ else None
+
+        ok, note = False, "🤷 Не понял формат. Попробуй ещё раз или нажми «Отмена»."
+        if kind == "prg" and len(parts_) >= 2 and parts_[1].isdigit() and 0 < int(parts_[1]) <= 3650:
+            uid_ = _who(parts_[0])
+            if uid_:
+                until_ = add_premium_days(uid_, int(parts_[1]), "admin")
+                await _dm(uid_, "🎁 Тебе выдан Premium.\n" + grant_text(int(parts_[1]), until_))
+                ok, note = True, f"✅ Выдано {parts_[1]} дн. пользователю {uid_}"
+            else:
+                note = "🤷 Не нашёл такого пользователя."
+        elif kind == "prx" and parts_:
+            uid_ = _who(parts_[0])
+            ok = uid_ is not None
+            note = (f"✅ Premium снят у {uid_}" if revoke_premium(uid_) else f"ℹ️ У {uid_} подписки не было") if ok else "🤷 Не нашёл такого пользователя."
+        elif kind == "prc" and len(parts_) >= 3 and parts_[1].isdigit() and parts_[2].isdigit():
+            code_ = parts_[0].upper()
+            prem()["promos"][code_] = {"days": int(parts_[1]), "uses": int(parts_[2]), "used_by": []}
+            _save_premium()
+            ok, note = True, f"✅ Промокод <code>{html_escape(code_)}</code>: {parts_[1]} дн., {parts_[2]} активаций"
+        if not ok:
+            admin_wait[admin_id] = (kind,)
+            await m.answer(note, reply_markup=cancel_kb())
+            return
+        text, kb = await premium_admin_view()
+        await m.answer(note + "\n\n" + text, reply_markup=kb, parse_mode="HTML")
 
     elif kind in ("oxl", "oxu", "oxs"):
         st = opus_state()
@@ -4647,7 +5475,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
-               "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr"):
+               "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
+               "pa", "pag", "pax", "pac"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -4828,6 +5657,18 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     elif act == "tk":
         await show(await tokens_view(int(arg) if arg.isdigit() else 0))
+
+    elif act == "pa":
+        await show(await premium_admin_view())
+
+    elif act in ("pag", "pax", "pac"):
+        admin_wait[admin_id] = ({"pag": "prg", "pax": "prx", "pac": "prc"}[act],)
+        prompt = {
+            "pag": "➕ Отправь <code>ID дни</code> или <code>@username дни</code>, например <code>123456789 30</code>.",
+            "pax": "❌ Отправь ID или @username, у кого забрать Premium.",
+            "pac": "🎟 Отправь <code>КОД дни использований</code>, например <code>FRIEND 7 10</code>.",
+        }[act]
+        await edit_panel(cq, prompt, cancel_kb())
 
     elif act in ("ox", "oxr"):
         if act == "oxr":
@@ -5064,9 +5905,16 @@ async def new_user_middleware(handler, event: Message, data: dict):
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def on_start(m: Message) -> None:
-    await m.answer("⌨️ Кнопки внизу включены", reply_markup=main_kb(m.from_user.id))
-    text, kb = start_view(m.from_user.id)
+    uid = m.from_user.id
+    await ref_credit(m)
+    promo_unblock(uid)
+    await m.answer("⌨️ Кнопки внизу включены", reply_markup=main_kb(uid))
+    text, kb = start_view(uid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
+    if uid not in known_users["owners"] and uid not in known_users["conn"]:
+        await send_tutorial(m.chat.id)               # обучение картинками — тем, кто ещё не подключил бота
+    if not has_full_ai(uid):
+        await send_ad(uid, 0, optout_btn=False)      # сразу объявление о Premium
 
 
 @dp.message(Command("id"), F.chat.type == "private")
@@ -5219,8 +6067,8 @@ async def code_answer(m: Message, prompt: str) -> None:
     hist = code_history[m.chat.id]
     hist.append({"role": "user", "content": prompt})
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
-    answer = await ask_ai(list(hist), AI_SYSTEM_CODE, uid=m.from_user.id, timeout=180,
-                          task="code")
+    answer = await ask_ai(list(hist)[-history_limit(m.from_user.id, CODE_HISTORY):], AI_SYSTEM_CODE,
+                          uid=m.from_user.id, timeout=180, task="code")
     if answer.startswith("⚠️"):
         hist.pop()                              # не засоряем историю неудачным запросом
         await m.answer(answer)
@@ -5231,6 +6079,536 @@ async def code_answer(m: Message, prompt: str) -> None:
 
 def _ai_chat_allowed(uid: int) -> bool:
     return AI_CHAT_FOR_ALL or uid in owners.values() or uid in ADMIN_IDS
+
+
+# ---------- 💎 Premium-подписка (оплата Telegram Stars) ----------
+# Что даёт: ВСЕ провайдеры и модели с личным выбором (/model), своя модель по ID, Claude Opus
+# (с личным лимитом), пробный период, промокоды, напоминания о продлении.
+# Переменные: PREMIUM_PLANS="7:100,30:300,90:750" (дни:Stars), PREMIUM_TRIAL_DAYS=1,
+# PREMIUM_OPUS_CAP=40000 (токенов Claude на человека за окно), PAY_SUPPORT="@username для вопросов по оплате".
+PREMIUM_FILE = "premium.json"
+PREMIUM_BTN = "💎 Premium"
+PREMIUM_TRIAL_DAYS = int(os.getenv("PREMIUM_TRIAL_DAYS", "1") or 0)
+PREMIUM_OPUS_CAP = int(os.getenv("PREMIUM_OPUS_CAP", "40000") or 40000)
+PAY_SUPPORT = os.getenv("PAY_SUPPORT", "администратору бота")
+
+
+def _parse_plans(raw: str) -> list[tuple[int, int]]:
+    out = []
+    for part in raw.split(","):
+        d, _, st = part.strip().partition(":")
+        if d.strip().isdigit() and st.strip().isdigit() and int(d) > 0 and int(st) > 0:
+            out.append((int(d), int(st)))
+    return out or [(7, 100), (30, 300), (90, 750)]
+
+
+PREMIUM_PLANS = _parse_plans(os.getenv("PREMIUM_PLANS", "7:100,30:300,90:750"))
+premium: dict = _read_json(PREMIUM_FILE, {})
+
+
+def prem() -> dict:
+    for k, v in (("subs", {}), ("promos", {}), ("trial_used", []), ("payments", []), ("choice", {}),
+                 ("persona", {}), ("refs", {})):
+        premium.setdefault(k, v)
+    return premium
+
+
+def _save_premium() -> None:
+    _write_json(PREMIUM_FILE, premium)
+    schedule_usage_backup()
+
+
+def premium_until(uid: int) -> float:
+    return float(prem()["subs"].get(str(uid), {}).get("until", 0) or 0)
+
+
+def is_premium(uid: int) -> bool:
+    return premium_until(uid) > time.time()
+
+
+def has_full_ai(uid: int) -> bool:
+    """Все провайдеры и модели: админы, главные админы и подписчики Premium."""
+    return is_panel_admin(uid) or is_premium(uid)
+
+
+def add_premium_days(uid: int, days: int, source: str) -> float:
+    was = has_full_ai(uid)
+    p = prem()
+    sub = p["subs"].setdefault(str(uid), {"until": 0, "since": time.time()})
+    sub["until"] = max(time.time(), float(sub.get("until", 0))) + days * 86400
+    sub["source"] = source
+    sub["warned"] = []
+    _save_premium()
+    if not was:
+        kb_refresh_soon(uid, "💎 <b>Premium включён!</b> Внизу появились кнопки: лимит Claude, провайдеры, "
+                             "характер ИИ и расход 👇")
+    return sub["until"]
+
+
+def revoke_premium(uid: int) -> bool:
+    p = prem()
+    had = p["subs"].pop(str(uid), None) is not None
+    p["choice"].pop(str(uid), None)
+    _save_premium()
+    return had
+
+
+def user_ai_pick(uid: int | None) -> tuple[str, str] | None:
+    """Личный выбор провайдера и модели (только пока есть доступ и ключ провайдера на месте)."""
+    if not uid or not has_full_ai(uid):
+        return None
+    c = prem()["choice"].get(str(uid))
+    if not c:
+        return None
+    cfg = AI_PROVIDERS.get(c.get("pid"))
+    if not cfg or not cfg["key"] or not c.get("model"):
+        return None
+    return c["pid"], c["model"]
+
+
+def set_user_ai(uid: int, pid: str | None, model: str | None) -> None:
+    if pid and model:
+        prem()["choice"][str(uid)] = {"pid": pid, "model": model}
+    else:
+        prem()["choice"].pop(str(uid), None)
+    _save_premium()
+
+
+def premium_models() -> list[tuple[str, str, str]]:
+    """Каталог моделей для личного выбора: (провайдер, модель, название). Только доступные по ключам."""
+    seen, out = set(), []
+    for sec in ("chat", "fast", "code", "think"):
+        for it in AI_SECTIONS.get(sec, {}).get("items", []):
+            if ais_lock(sec, it) or (it[0], it[1]) in seen:
+                continue
+            seen.add((it[0], it[1]))
+            out.append((it[0], it[1], it[2]))
+    return out
+
+
+async def _dm(uid: int, text: str, kb: InlineKeyboardMarkup | None = None) -> bool:
+    try:
+        await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
+        return True
+    except Exception as e:
+        print("Premium: не удалось написать", uid, e)
+        return False
+
+
+def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    until = premium_until(uid)
+    if is_panel_admin(uid):
+        status = "👑 Ты админ — у тебя уже есть всё, подписка не нужна."
+    elif until > time.time():
+        status = f"✅ <b>Premium активен</b> до {fmt_ts(until)} (осталось {fmt_left(until - time.time())})"
+    else:
+        status = "Сейчас у тебя бесплатный доступ."
+    text = (
+        "💎 <b>Premium</b>\n\n" + status + "\n\n"
+        "<b>Что входит:</b>\n"
+        "• 🧠 <b>Все провайдеры и модели</b>: Claude Opus, Gemini, GPT, DeepSeek, Llama и др. — /model\n"
+        "• 🔧 Любая своя модель по ID: <code>/model провайдер модель</code>\n"
+        "• ♾ <b>Без дневного лимита</b> запросов к ИИ"
+        + (f" (бесплатно — {FREE_DAILY_REQUESTS} в день)" if FREE_DAILY_REQUESTS > 0 else "") + "\n"
+        f"• 🧵 Память диалога в {PREMIUM_HISTORY_MULT} раза длиннее\n"
+        "• 🎭 Свой характер ИИ — /persona (учитель, друг, редактор, переводчик или твой текст)\n"
+        f"• 🎼 Claude Opus: до {fmt_tokens(PREMIUM_OPUS_CAP)} токенов за период\n"
+        "• 🛟 Автозамена: если твоя модель не ответила, бот сам возьмёт запасную\n"
+        "• 🏷 Перед ответом видно, какая модель отвечает\n"
+        "• 📈 Расход и лимиты — /usage\n"
+        "• 🔘 Кнопки меню внизу: лимит Claude, провайдеры, характер ИИ\n"
+        + (f"• 🤝 Приглашай друзей: +{REF_DAYS} дн. каждому — /ref\n" if REF_DAYS > 0 else "")
+        + "• 🎟 Промокоды — /promo КОД · 🔔 напоминание о продлении\n\n"
+        "Оплата — Telegram Stars ⭐")
+    rows = [[btn(f"⭐ {d} дн. — {st} Stars", f"pr:buy:{d}")] for d, st in PREMIUM_PLANS]
+    if (PREMIUM_TRIAL_DAYS > 0 and uid not in prem()["trial_used"] and not is_premium(uid)
+            and not is_panel_admin(uid)):
+        rows.append([btn(f"🎁 Попробовать бесплатно ({PREMIUM_TRIAL_DAYS} дн.)", "pr:trial")])
+    if has_full_ai(uid):
+        rows.append([btn("🧠 Выбрать модель", "pr:model")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def upm_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    pick = user_ai_pick(uid)
+    items = premium_models()
+    if pick:
+        cur = f"{html_escape(AI_PROVIDERS[pick[0]]['label'])} · <code>{html_escape(pick[1])}</code>"
+    else:
+        cur = "как у бота (общий выбор)"
+    text = (f"🧠 <b>Твоя модель</b>\n\nСейчас: {cur}\n\n"
+            "Выбор действует только на твои запросы. Своя модель по ID: "
+            "<code>/model провайдер модель</code>\n"
+            f"Провайдеры: <code>{', '.join(k for k, v in AI_PROVIDERS.items() if v['key'])}</code>")
+    rows = []
+    for i, (pid, model, title) in enumerate(items):
+        mark = "✅ " if pick == (pid, model) else ""
+        rows.append([btn(f"{mark}{title}"[:60], f"pm:{i}")])
+    rows.append([btn("♻️ Как у бота", "pm:reset")])
+    rows.append([btn("⬅️ Назад", "pr:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def grant_text(days: int, until: float) -> str:
+    return f"💎 Premium активен до {fmt_ts(until)} (+{days} дн.). Выбрать модель: /model"
+
+
+@dp.message(Command("premium"), F.chat.type == "private")
+async def on_premium(m: Message) -> None:
+    text, kb = premium_view(m.from_user.id)
+    await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(F.chat.type == "private", F.text == PREMIUM_BTN)
+async def on_premium_btn(m: Message) -> None:
+    await on_premium(m)
+
+
+@dp.message(Command("paysupport"), F.chat.type == "private")
+async def on_paysupport(m: Message) -> None:
+    mine = [p for p in prem()["payments"] if p.get("uid") == m.from_user.id][-3:]
+    ids = "\n".join(f"• {fmt_ts(p['ts'])} — {p['stars']}⭐ — <code>{html_escape(p.get('charge') or '—')}</code>"
+                    for p in mine)
+    await m.answer("💬 <b>Вопросы по оплате и возврат</b>\n\n"
+                   f"Напиши {html_escape(PAY_SUPPORT)} и укажи номер платежа."
+                   + (f"\n\nТвои платежи:\n{ids}" if ids else ""), parse_mode="HTML")
+
+
+@dp.message(Command("promo"), F.chat.type == "private")
+async def on_promo(m: Message, command: CommandObject) -> None:
+    code = (command.args or "").strip().upper()
+    if not code:
+        await m.answer("🎟 Напиши промокод так: /promo КОД")
+        return
+    p = prem()
+    pr = p["promos"].get(code)
+    uid = m.from_user.id
+    if not pr or len(pr.get("used_by", [])) >= pr.get("uses", 0):
+        await m.answer("❌ Такого промокода нет или он закончился.")
+    elif uid in pr.get("used_by", []):
+        await m.answer("⚠️ Ты уже активировал этот промокод.")
+    else:
+        pr.setdefault("used_by", []).append(uid)
+        until = add_premium_days(uid, int(pr["days"]), f"promo:{code}")
+        await m.answer("🎉 Промокод принят!\n" + grant_text(int(pr["days"]), until))
+
+
+@dp.message(Command("model"), F.chat.type == "private")
+async def on_model_cmd(m: Message, command: CommandObject) -> None:
+    uid = m.from_user.id
+    if not has_full_ai(uid):
+        text, kb = premium_view(uid)
+        await m.answer("🔒 Выбор модели — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
+        return
+    args = (command.args or "").split()
+    if args and args[0].lower() in ("reset", "сброс"):
+        set_user_ai(uid, None, None)
+        await m.answer("♻️ Вернул общий выбор бота.")
+    elif len(args) >= 2:
+        pid, model = args[0].lower(), " ".join(args[1:])
+        cfg = AI_PROVIDERS.get(pid)
+        if not cfg or not cfg["key"]:
+            avail = ", ".join(k for k, v in AI_PROVIDERS.items() if v["key"])
+            await m.answer(f"⚠️ Нет такого провайдера. Доступны: {avail}")
+            return
+        set_user_ai(uid, pid, model)
+        await m.answer(f"✅ Теперь отвечает {cfg['label']} · {model}\nЕсли будет ошибка 404 — такой модели у сервиса нет, "
+                       "выбери другую или /model reset.")
+    else:
+        text, kb = upm_view(uid)
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("pr:"))
+async def on_premium_cb(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    parts = cq.data.split(":")
+    act, arg = parts[1], (parts[2] if len(parts) > 2 else "")
+    if cq.message is None:
+        await cq.answer()
+        return
+    if act == "menu":
+        await edit_panel(cq, *premium_view(uid))
+        await cq.answer()
+    elif act == "model":
+        if not has_full_ai(uid):
+            await cq.answer("Нужен Premium", show_alert=True)
+            return
+        await edit_panel(cq, *upm_view(uid))
+        await cq.answer()
+    elif act == "trial":
+        if PREMIUM_TRIAL_DAYS <= 0 or uid in prem()["trial_used"] or is_premium(uid):
+            await cq.answer("Пробный период недоступен", show_alert=True)
+            return
+        prem()["trial_used"].append(uid)
+        until = add_premium_days(uid, PREMIUM_TRIAL_DAYS, "trial")
+        await edit_panel(cq, *premium_view(uid))
+        await cq.answer("🎁 Пробный период включён")
+        await _dm(uid, grant_text(PREMIUM_TRIAL_DAYS, until))
+    elif act == "buy":
+        plan = next(((d, s) for d, s in PREMIUM_PLANS if str(d) == arg), None)
+        if not plan:
+            await cq.answer("Тариф не найден", show_alert=True)
+            return
+        days, stars = plan
+        try:
+            await bot.send_invoice(
+                chat_id=uid, title=f"Premium · {days} дн.",
+                description="Все провайдеры и модели ИИ, личный выбор модели, Claude Opus.",
+                payload=f"prem:{days}", currency="XTR",
+                prices=[LabeledPrice(label=f"Premium {days} дн.", amount=stars)])
+            await cq.answer()
+        except Exception as e:
+            print("Premium: не удалось выставить счёт:", e)
+            await cq.answer("Не удалось выставить счёт, попробуй позже", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("pm:"))
+async def on_model_cb(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    if cq.message is None or not has_full_ai(uid):
+        await cq.answer("Нужен Premium", show_alert=True)
+        return
+    arg = cq.data.split(":", 1)[1]
+    notice = None
+    if arg == "reset":
+        set_user_ai(uid, None, None)
+        notice = "Как у бота"
+    elif arg.isdigit():
+        items = premium_models()
+        if int(arg) < len(items):
+            pid, model, title = items[int(arg)]
+            set_user_ai(uid, pid, model)
+            notice = f"Выбрано: {title}"
+    await edit_panel(cq, *upm_view(uid))
+    await cq.answer(notice)
+
+
+@dp.pre_checkout_query()
+async def on_pre_checkout(q: PreCheckoutQuery) -> None:
+    days = q.invoice_payload.split(":")[1] if q.invoice_payload.startswith("prem:") else ""
+    plan = next(((d, s) for d, s in PREMIUM_PLANS if str(d) == days), None)
+    ok = bool(plan) and q.currency == "XTR" and q.total_amount == plan[1]
+    await q.answer(ok=ok, error_message=None if ok else "Тариф изменился, открой /premium и попробуй снова")
+
+
+@dp.message(F.successful_payment)
+async def on_paid(m: Message) -> None:
+    sp = m.successful_payment
+    uid = m.from_user.id
+    days = int(sp.invoice_payload.split(":")[1]) if sp.invoice_payload.startswith("prem:") else 0
+    if days <= 0:
+        return
+    until = add_premium_days(uid, days, "stars")
+    p = prem()
+    p["payments"].append({"uid": uid, "stars": sp.total_amount, "days": days, "ts": time.time(),
+                          "charge": sp.telegram_payment_charge_id})
+    del p["payments"][:-500]
+    _save_premium()
+    await m.answer("🎉 Спасибо за оплату!\n" + grant_text(days, until)
+                   + "\nВыбрать модель: /model · вопросы по оплате: /paysupport", reply_markup=main_kb(uid))
+    for aid in sorted(ADMIN_IDS):
+        await _dm(aid, f"💎 Новая оплата: {html_escape(user_name(uid))} (<code>{uid}</code>) — "
+                       f"{sp.total_amount}⭐ за {days} дн.")
+
+
+async def premium_watcher() -> None:
+    """Раз в час: напоминает за 3 дня до конца подписки и сообщает, что она закончилась."""
+    while True:
+        try:
+            now = time.time()
+            changed = False
+            for k, sub in list(prem()["subs"].items()):
+                until, left = float(sub.get("until", 0)), float(sub.get("until", 0)) - now
+                w = sub.setdefault("warned", [])
+                if left <= 0 and "exp" not in w:
+                    w.append("exp")
+                    changed = True
+                    await _dm(int(k), "💎 Подписка Premium закончилась. Продлить: /premium", main_kb(int(k)))
+                elif 0 < left <= 3 * 86400 and "soon" not in w:
+                    w.append("soon")
+                    changed = True
+                    await _dm(int(k), f"💎 Premium закончится через {fmt_left(left)} ({fmt_ts(until)}). Продлить: /premium")
+            if changed:
+                _save_premium()
+        except Exception as e:
+            print("Premium: ошибка проверки подписок:", e)
+        await asyncio.sleep(3600)
+
+
+async def premium_admin_view() -> tuple[str, InlineKeyboardMarkup]:
+    p = prem()
+    now = time.time()
+    active = sorted(((k, v) for k, v in p["subs"].items() if float(v.get("until", 0)) > now),
+                    key=lambda x: -float(x[1]["until"]))
+    await ensure_info([int(k) for k, _ in active[:15]])
+    stars = sum(x.get("stars", 0) for x in p["payments"])
+    lines = [f"{i}. {html_escape(user_name(int(k)))} (<code>{k}</code>) — до {fmt_ts(v['until'])} · {html_escape(str(v.get('source', '')))}"
+             for i, (k, v) in enumerate(active[:15], 1)]
+    last = [f"• {fmt_ts(x['ts'])} — {html_escape(user_name(x['uid']))} — {x['stars']}⭐/{x['days']} дн."
+            for x in p["payments"][-5:]]
+    promos = [f"<code>{html_escape(c)}</code> — {v['days']} дн., {len(v.get('used_by', []))}/{v['uses']}"
+              for c, v in p["promos"].items()]
+    text = (f"💎 <b>Premium</b>\n\nАктивных подписок: <b>{len(active)}</b> · пробный период брали: <b>{len(p['trial_used'])}</b>\n"
+            f"Оплат: <b>{len(p['payments'])}</b> на <b>{stars}⭐</b>\n"
+            f"Тарифы: {', '.join(f'{d} дн. = {s}⭐' for d, s in PREMIUM_PLANS)}\n\n"
+            + ("<b>Подписчики:</b>\n" + "\n".join(lines) if lines else "Активных подписчиков нет")
+            + ("\n\n<b>Последние оплаты:</b>\n" + "\n".join(last) if last else "")
+            + ("\n\n<b>Промокоды:</b>\n" + "\n".join(promos[-10:]) if promos else ""))
+    kb = [[btn("➕ Выдать дни", "adm:pag"), btn("❌ Отозвать", "adm:pax")],
+          [btn("🎟 Создать промокод", "adm:pac"), btn("🔄 Обновить", "adm:pa")],
+          [btn("⬅️ В меню", "adm:menu")]]
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+# ---------- 💎 Premium: лимиты бесплатной версии, память, характер ИИ, рефералы, /usage ----------
+# FREE_DAILY_REQUESTS — сколько запросов к ИИ в день у бесплатных (0 = без лимита). Premium и админы — без лимита.
+FREE_DAILY_REQUESTS = int(os.getenv("FREE_DAILY_REQUESTS", "30") or 0)
+PREMIUM_HISTORY_MULT = 3                      # Premium помнит в 3 раза больше сообщений
+REF_DAYS = int(os.getenv("REF_DAYS", "3") or 0)       # дней Premium за приглашённого (обоим)
+REF_MAX = int(os.getenv("REF_MAX", "10") or 10)       # сколько приглашений засчитываем одному человеку
+PERSONA_MAX = 500
+PERSONAS = {
+    "teacher": ("🎓 Учитель", "Объясняй как терпеливый учитель: просто, с примерами, шаг за шагом."),
+    "short": ("⚡ Кратко", "Отвечай максимально кратко: 1–3 предложения, без вступлений."),
+    "coder": ("👨‍💻 Senior-разработчик", "Ты senior-разработчик: отвечай точно, предлагай лучшие практики и предупреждай о подводных камнях."),
+    "editor": ("✍️ Редактор", "Ты редактор текстов: улучшай стиль, исправляй ошибки и коротко объясняй правки."),
+    "friend": ("🤝 Друг", "Общайся как близкий друг: тепло, неформально, с лёгким юмором."),
+    "translator": ("🌍 Переводчик", "Ты переводчик: переводи текст пользователя на английский (если он на английском — на русский), без пояснений."),
+}
+_skip_pick: contextvars.ContextVar[bool] = contextvars.ContextVar("skip_pick", default=False)
+
+
+def history_limit(uid: int | None, base: int) -> int:
+    return base * PREMIUM_HISTORY_MULT if uid and has_full_ai(uid) else base
+
+
+def get_persona(uid: int | None) -> str:
+    if not uid or not has_full_ai(uid):
+        return ""
+    return prem().setdefault("persona", {}).get(str(uid), "")
+
+
+def chat_system(uid: int | None) -> str:
+    persona = get_persona(uid)
+    return AI_SYSTEM_CHAT + (f"\n\nДополнительные пожелания пользователя к стилю ответов: {persona}" if persona else "")
+
+
+def free_limit_error(uid: int | None) -> str | None:
+    """Текст ошибки, если бесплатный пользователь исчерпал дневной лимит запросов к ИИ."""
+    if not uid or FREE_DAILY_REQUESTS <= 0 or has_full_ai(uid):
+        return None
+    used = ai_usage.get(day_key(), {}).get(str(uid), {}).get("req", 0)
+    if used >= FREE_DAILY_REQUESTS:
+        return (f"⚠️ Дневной лимит бесплатного ИИ исчерпан ({FREE_DAILY_REQUESTS} запросов). "
+                "Premium — без лимита: /premium")
+    return None
+
+
+async def ref_credit(m: Message) -> None:
+    """/start ref<ID> — бонусные дни Premium пригласившему и приглашённому."""
+    parts = (m.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if REF_DAYS <= 0 or not arg.startswith("ref") or not arg[3:].isdigit():
+        return
+    inviter, invitee = int(arg[3:]), m.from_user.id
+    p = prem()
+    refs = p.setdefault("refs", {})
+    if (inviter == invitee or str(invitee) in refs or str(invitee) in p["subs"]
+            or invitee in p["trial_used"] or is_panel_admin(invitee)):
+        return
+    if str(inviter) not in users_info and inviter not in ADMIN_IDS:
+        return
+    if sum(1 for v in refs.values() if v == inviter) >= REF_MAX:
+        return
+    refs[str(invitee)] = inviter
+    u1 = add_premium_days(invitee, REF_DAYS, "ref")
+    u2 = add_premium_days(inviter, REF_DAYS, "ref")
+    await _dm(invitee, "🎁 Ты пришёл по приглашению — подарок!\n" + grant_text(REF_DAYS, u1))
+    await _dm(inviter, f"🎉 По твоей ссылке пришёл {html_escape(user_name(invitee))}.\n" + grant_text(REF_DAYS, u2))
+
+
+@dp.message(Command("ref"), F.chat.type == "private")
+async def on_ref(m: Message) -> None:
+    uid = m.from_user.id
+    if REF_DAYS <= 0:
+        await m.answer("Реферальная программа сейчас выключена.")
+        return
+    name = (await bot.me()).username
+    n = sum(1 for v in prem().setdefault("refs", {}).values() if v == uid)
+    await m.answer(
+        f"🤝 <b>Пригласи друга — получите по {REF_DAYS} дн. Premium каждый</b>\n\n"
+        f"Твоя ссылка:\nhttps://t.me/{name}?start=ref{uid}\n\n"
+        f"Приглашено: <b>{n}</b> из {REF_MAX} (бонус засчитывается за новых людей).", parse_mode="HTML")
+
+
+@dp.message(Command("usage"), F.chat.type == "private")
+async def on_usage(m: Message) -> None:
+    uid = m.from_user.id
+    row = ai_usage.get(day_key(), {}).get(str(uid), {})
+    until = premium_until(uid)
+    if is_panel_admin(uid):
+        plan = "👑 админ — без лимитов"
+    elif until > time.time():
+        plan = f"💎 Premium до {fmt_ts(until)}"
+    else:
+        lim = f"{FREE_DAILY_REQUESTS} запросов в день" if FREE_DAILY_REQUESTS > 0 else "без лимита"
+        plan = f"🆓 бесплатный ({lim})"
+    text = (f"📈 <b>Твой расход ИИ</b>\n\nТариф: {plan}\n"
+            f"Сегодня: <b>{row.get('req', 0)}</b> запросов · <b>{fmt_tokens(row.get('tokens', 0))}</b> токенов\n")
+    if FREE_DAILY_REQUESTS > 0 and not has_full_ai(uid):
+        text += f"Осталось на сегодня: <b>{max(0, FREE_DAILY_REQUESTS - row.get('req', 0))}</b>\n"
+    if has_full_ai(uid) and not is_panel_admin(uid):
+        opus = opus_state()["by_user"].get(str(uid), {}).get("tokens", 0)
+        text += f"Claude Opus в этом периоде: <b>{fmt_tokens(opus)}</b> из {fmt_tokens(PREMIUM_OPUS_CAP)}\n"
+    pick = user_ai_pick(uid)
+    if pick:
+        text += f"Твоя модель: <code>{html_escape(pick[1])}</code>\n"
+    await m.answer(text + "\nДетали и подписка: /premium", parse_mode="HTML")
+
+
+def persona_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    cur = get_persona(uid)
+    text = ("🎭 <b>Характер ИИ</b>\n\nСтиль, в котором бот отвечает тебе в чате. "
+            "Выбери готовый или напиши свой: <code>/persona твой текст</code>\n\n"
+            f"Сейчас: {html_escape(cur) if cur else 'обычный'}")
+    rows = [[btn(title, f"pp:{k}")] for k, (title, _) in PERSONAS.items()]
+    rows.append([btn("♻️ Обычный", "pp:off")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("persona"), F.chat.type == "private")
+async def on_persona(m: Message, command: CommandObject) -> None:
+    uid = m.from_user.id
+    if not has_full_ai(uid):
+        text, kb = premium_view(uid)
+        await m.answer("🔒 Характер ИИ — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
+        return
+    arg = (command.args or "").strip()
+    if arg:
+        prem().setdefault("persona", {})[str(uid)] = arg[:PERSONA_MAX]
+        _save_premium()
+        await m.answer("✅ Запомнил. Теперь отвечаю в таком стиле. Сбросить: /persona и «Обычный».")
+    else:
+        text, kb = persona_view(uid)
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("pp:"))
+async def on_persona_cb(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    if cq.message is None or not has_full_ai(uid):
+        await cq.answer("Нужен Premium", show_alert=True)
+        return
+    key = cq.data.split(":", 1)[1]
+    per = prem().setdefault("persona", {})
+    if key == "off":
+        per.pop(str(uid), None)
+    elif key in PERSONAS:
+        per[str(uid)] = PERSONAS[key][1]
+    _save_premium()
+    await edit_panel(cq, *persona_view(uid))
+    await cq.answer("Готово")
 
 
 @dp.message(Command("code"), F.chat.type == "private")
@@ -5273,7 +6651,8 @@ async def on_private_text(m: Message) -> None:
     hist = chat_history[m.chat.id]
     hist.append({"role": "user", "content": m.text})
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
-    answer = await ask_ai(list(hist), AI_SYSTEM_CHAT, uid=m.from_user.id)
+    answer = await ask_ai(list(hist)[-history_limit(m.from_user.id, AI_HISTORY):],
+                          chat_system(m.from_user.id), uid=m.from_user.id)
     if not answer.startswith("⚠️"):
         hist.append({"role": "assistant", "content": answer})
     else:
@@ -5329,6 +6708,8 @@ async def on_startup(bot: Bot) -> None:
         allowed_updates=dp.resolve_used_update_types(),
     )
     await restore_usage()
+    asyncio.create_task(premium_watcher())
+    asyncio.create_task(promo_scheduler())
 
 
 async def health(request: web.Request) -> web.Response:
@@ -5349,6 +6730,8 @@ def run_webhook() -> None:
 async def run_polling() -> None:
     await bot.delete_webhook()
     await restore_usage()
+    asyncio.create_task(premium_watcher())
+    asyncio.create_task(promo_scheduler())
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
