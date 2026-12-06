@@ -200,7 +200,7 @@ const newS=()=>{const s={id:Date.now(),t:'Новая сессия',m:[],ts:Date.
 if(SS.length){CUR=SS.reduce((a,b)=>(b.ts||0)>(a.ts||0)?b:a);M=CUR.m}else newS();
 const save=()=>{CUR.ts=Date.now();const u=CUR.m.find(x=>x.r==='u');if(u&&!CUR.rn)CUR.t=u.t.slice(0,40);SS=SS.filter(s=>s.m.length||s===CUR);if(SS.length>50){const keep=SS.filter(s=>s.pin||s===CUR),rest=SS.filter(s=>!s.pin&&s!==CUR).sort((a,b)=>b.ts-a.ts).slice(0,Math.max(0,50-keep.length));SS=SS.filter(s=>keep.includes(s)||rest.includes(s))}
   for(const strip of [0,1]){try{localStorage.setItem('cc2',JSON.stringify(SS.map(s=>({...s,m:s.m.slice(-60).map(x=>strip?{...x,x:undefined,fa:undefined}:x)}))));return}catch(e){}}};
-const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc=s=>String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),1600)}
 async function api(p,b){
   if(DEMO)return demo(p,b);
@@ -382,7 +382,7 @@ $('#me').addEventListener('click',async e=>{
   if(tr){hap();const r=await api('trial');toast(r.ok?'Пробный период включён 🎁':r.error||'Недоступно');if(r.ok){me();init()}return}
   const k=e.target.closest('[data-k]'),s=e.target.closest('[data-sh]');hap();
   if(k){try{await navigator.clipboard.writeText(k.dataset.k)}catch(_){}toast('Скопировано')}
-  if(s){const u='https://t.me/share/url?url='+encodeURIComponent(s.dataset.sh)+'&text='+encodeURIComponent('Бот с ИИ, Claude Code и командами для чатов');tg?tg.openTelegramLink(u):window.open(u)}});
+  if(s){const u='https://t.me/share/url?url='+encodeURIComponent(s.dataset.sh)+'&text='+encodeURIComponent('Бот с ИИ, Claude Code и командами для чатов');{try{if(tg&&tg.openTelegramLink)tg.openTelegramLink(u);else window.open(u)}catch(_){window.open(u)}}}});
 
 /* ===== 5. запуск кода ===== */
 let RUN={};
@@ -495,7 +495,7 @@ $('#guide').addEventListener('input',e=>{if(e.target.id==='q')gsearch(e.target.v
 
 /* ===== 5. настройки: АФК, мост, характер ИИ ===== */
 let S=null,ADM=false,SSUB='main',AM='text',AD=null,UU=null;
-const ask=(msg,cb)=>{if(tg&&tg.showConfirm)tg.showConfirm(msg,ok=>ok&&cb());else if(confirm(msg))cb()};
+const ask=(msg,cb)=>{try{if(tg&&tg.showConfirm){tg.showConfirm(msg,ok=>ok&&cb());return}}catch(_){}if(confirm(msg))cb()};
 async function setS(b,ok){let r;try{r=await api('setsettings',b)}catch(_){toast('Нет связи с ботом');return false}
   toast(r.ok?ok:r.error||'Не удалось');if(r.ok)await st();return r.ok}
 async function st(){
@@ -530,7 +530,7 @@ $('#st').addEventListener('click',async e=>{
   const g=k=>e.target.closest('['+k+']');hap();
   if(g('data-sb')){SSUB='main';UU=null;return st()}
   if(g('data-adm')){SSUB='admin';return st()}
-  const th=g('data-th');
+  const th=e.target.closest('button[data-th]');
   if(th){TH=th.dataset.th;try{localStorage.setItem('cc_th',TH)}catch(_){}applyTh();document.querySelectorAll('[data-th]').forEach(b=>b.classList.toggle('on',b===th));return}
   const am=g('data-am');
   if(am){AM=am.dataset.am;document.querySelectorAll('[data-am]').forEach(b=>b.classList.toggle('on',b===am));
@@ -797,7 +797,7 @@ $('#env').addEventListener('click',async e=>{const g=s=>e.target.closest(s);hap(
     return envPreview(p,d.c)}
   const o=g('[data-o]');if(o)return eOpen(EF[+o.dataset.o].p);
   if(g('[data-nf]'))return eEditor('','');
-  if(g('[data-rs]')){if(!await new Promise(r=>tg&&tg.showConfirm?tg.showConfirm('Удалить ВСЕ файлы и пакеты в среде?',r):r(confirm('Удалить ВСЕ файлы и пакеты в среде?'))))return;const r=await eapi('reset');toast(r.ok?'Среда сброшена':r.error||'Не удалось');eStatus();eFiles()}});
+  if(g('[data-rs]')){if(!await new Promise(r=>{try{if(tg&&tg.showConfirm)return tg.showConfirm('Удалить ВСЕ файлы и пакеты в среде?',r)}catch(_){}r(confirm('Удалить ВСЕ файлы и пакеты в среде?'))}))return;const r=await eapi('reset');toast(r.ok?'Среда сброшена':r.error||'Не удалось');eStatus();eFiles()}});
 $('#env').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='ec'){e.preventDefault();$('#ego').click()}});
 $('#sheet').addEventListener('click',async e=>{
   if(e.target.closest('[data-pv]')){const p=($('#enm').value||'').trim()||'snippet.html',c=$('#eed').value;
