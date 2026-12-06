@@ -209,7 +209,7 @@ async function api(p,b){
   let tx='';try{tx=await r.text()}catch(_){}
   try{return JSON.parse(tx)}catch(_){const rid=(r.headers.get('cf-ray')||(tx.match(/Ray ID:?\s*(?:<[^>]*>\s*)*([0-9a-f]{12,})/i)||[])[1]||'');const ti=(tx.match(/<title[^>]*>([^<]*)/i)||[])[1]||'',sn=(ti.trim()||tx.replace(/<(style|script)\b[\s\S]*?<\/\1>/gi,' ').replace(/@font-face\s*\{[^}]*\}/gi,' ').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim()).slice(0,160);
     return{ok:false,error:(r.status===401?'Сессия устарела — закрой приложение и открой снова из бота':'Ошибка сервера ('+r.status+')'+(sn?': '+sn:'')+(rid?' · Ray ID: '+rid:'')+(r.status===403?' — блокировка на стороне хостинга (Cloudflare Render), не бота':''))}}}
-function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',title:'Второй пилот',connected:true,until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
+function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',title:'Второй пилот',connected:true,until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',bot:'demo_bot',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
  {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
 function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+(EXT[l.toLowerCase()]||l):'')}
 function fmt(t){
@@ -293,7 +293,7 @@ function guide(){
   const g=$('#guide'),c=CATS.find(x=>x.id===CAT),bg=c=>`style="background:linear-gradient(135deg,${c[0]},${c[1]})"`;
   g.scrollTop=0;
   if(c){g.innerHTML=`<button class=back data-b>‹ Все разделы</button><div class=dh ${bg(c.c)}>${sv(c.i,'bg')}<div class=ic>${sv(c.i)}</div><h2>${c.t}</h2><p>${c.d}</p></div>`
-   +(c.steps?c.steps.map((s,i)=>`<div class=st><div class=sn>${sv(s[0])}</div><div><b>${i+1}. ${s[1]}</b><small>${s[2]}</small></div></div>`).join('')+'<p class=note>Нужен Telegram Premium: подключение ботов — функция Telegram Business. Команды с точкой пиши сам в личных чатах — собеседник их не увидит.</p>':'')
+   +(c.steps?c.steps.map((s,i)=>`<div class=st><div class=sn>${sv(s[0])}</div><div><b>${i+1}. ${s[1]}</b><small>${s[2]}</small></div></div>`).join('')+'<p class=note>Нужен Telegram Premium: подключение ботов — функция Telegram Business. Команды с точкой пиши сам в личных чатах — собеседник их не увидит.</p>'+(c.id==='conn'?'<div class=two style="margin:10px 0"><button class="ghost g2" data-bot=copy>📋 Скопировать ссылку</button><button class=ghost data-bot=open>🤖 Профиль бота</button></div><p class=note>Ссылку или @имя бота вставь в поиск на шаге 3. Профиль откроет бота, чтобы его сразу найти.</p>':''):'')
    +(c.cmds||[]).map(x=>`<button class=cmd data-k="${esc(x[0])}"><code>${esc(x[0])}</code><span>${x[1]}</span></button>`).join('')
    +(c.cmds?'<p class=note>Нажми на команду, чтобы скопировать.</p>':'')+(c.id==='mk'?'<p class=note>📷 Пришли боту любое фото без подписи: под ним появятся кнопки «Улучшить», «Реставрация», «Стилизация» и «Своя правка».</p>':'')+(c.id==='code'?'<button class="big promo" data-go><b>Открыть Claude Code</b><small>Пиши задачу — получай готовые файлы</small></button>':'');return}
   g.innerHTML=`<input class=sq id=q placeholder="Поиск по командам…" autocomplete=off><div id=gres></div><div id=gmain>
@@ -311,6 +311,13 @@ function guide(){
   <h3 class=sh>Все разделы</h3>
   <div class="grid sm">${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`;
   homeStat();homeLoad()}
+async function botLink(act){
+  let u=HOME&&HOME.p&&HOME.p.bot;
+  if(!u){try{const p=await api('profile');if(p&&p.ok){HOME={ts:Date.now(),p};u=p.bot}}catch(_){}}
+  if(!u)return toast('Не удалось получить имя бота');
+  const url='https://t.me/'+u;
+  if(act==='open'){tg?tg.openTelegramLink(url):window.open(url);return}
+  await copyTxt(url);toast('Ссылка скопирована: @'+u)}
 /* первая страница: статус тарифа и подключения (один запрос profile, кэш 30 с) */
 let HOME=null,HBUSY=false,BT='';
 const HSC={admin:['#7a5cff','#4326b8'],premium:['#f0b84a','#b9741c'],free:['#6b7a90','#38465a']};
@@ -334,6 +341,7 @@ function show(v){['code','guide','me','st','env'].forEach(k=>$('#'+k).classList.
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{hap();show(t.dataset.t)});
 $('#guide').addEventListener('click',async e=>{
   const c=e.target.closest('[data-c]'),k=e.target.closest('[data-k]');hap();
+  const bb=e.target.closest('[data-bot]');if(bb)return botLink(bb.dataset.bot);
   const tb=e.target.closest('[data-tab]');if(tb)return show(tb.dataset.tab);
   if(e.target.closest('[data-go]'))return show('code');
   if(e.target.closest('[data-b]')){CAT=null;return guide()}
@@ -491,7 +499,7 @@ function drawSt(){
   let h='<div class=gh><h2>Настройки</h2><p>АФК, мост и характер ИИ — без команд.</p></div>';
   h+=`<h3 class=sh>🎨 Тема</h3><div class=box2><div class=seg style="margin:0">${[['auto','Как в Telegram'],['dark','Тёмная'],['light','Светлая']].map(x=>`<button data-th=${x[0]} class="${TH===x[0]?'on':''}">${x[1]}</button>`).join('')}</div></div>`;
   h+=`<h3 class=sh><span class="dot${a.on?' on':''}"></span>АФК-автоответчик</h3><div class=box2>`;
-  if(!d.connected)h+='<p class=note style="margin:0">Бот не подключён к твоему аккаунту. Как подключить — вкладка «Команды», раздел «Подключение».</p>';
+  if(!d.connected)h+='<p class=note style="margin:0">Бот не подключён к твоему аккаунту. Как подключить — вкладка «Команды», раздел «Подключение».</p><button class="ghost g2" data-c=conn style="width:100%;margin-top:8px">🔌 Как подключить</button>';
   else h+=`<p style="margin:0 0 4px">${a.on?'Включён с '+esc(a.since)+' · режим: '+(a.mode==='ai'?'ИИ':'текст'):'Выключен'}</p>
     <div class=seg><button data-am=text class="${AM==='text'?'on':''}">Текст</button><button data-am=ai class="${AM==='ai'?'on':''}">ИИ отвечает</button></div>
     <textarea class=ta id=afkt maxlength=300 placeholder="${AM==='ai'?'Контекст для ИИ, например: на паре до 15:00':'Текст автоответа (можно оставить пустым)'}">${esc(a.text)}</textarea>

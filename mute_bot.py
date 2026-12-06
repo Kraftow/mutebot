@@ -8384,7 +8384,7 @@ async def cc_profile(uid: int) -> dict:
            "ref_link": f"https://t.me/{me}?start=ref{uid}" if REF_DAYS > 0 else "",
            "plans": [{"days": d, "stars": s} for d, s in PREMIUM_PLANS],
            "trial": PREMIUM_TRIAL_DAYS if (not full and uid not in prem()["trial_used"]) else 0,
-           "title": BOT_TITLE, "connected": bool(_cc_conns(uid))}
+           "title": BOT_TITLE, "connected": _cc_connected(uid), "bot": me}
     if full and not admin:
         out["opus"] = opus_state()["by_user"].get(str(uid), {}).get("tokens", 0)
     return out
@@ -8436,6 +8436,25 @@ def _cc_conns(uid: int) -> list[str]:
     return [c for c, o in owners.items() if o == uid]
 
 
+def _cc_connected(uid: int) -> bool:
+    """owners живёт только в памяти и пустеет после перезапуска, поэтому смотрим ещё и сохранённый список подключивших."""
+    return bool(_cc_conns(uid)) or uid in known_users["owners"] or uid in known_users["conn"]
+
+
+async def _cc_restore_owners() -> None:
+    """После перезапуска заново узнаёт владельцев бизнес-подключений (по id из afk/мутов), чтобы owners не был пустым."""
+    for conn_id in list(set(afk) | set(muted)):
+        if conn_id in owners:
+            continue
+        try:
+            conn = await bot.get_business_connection(conn_id)
+            if conn.is_enabled:
+                owners[conn_id] = conn.user.id
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+
+
 def cc_settings(uid: int) -> dict:
     """Данные для вкладки «Настройки»."""
     conns = _cc_conns(uid)
@@ -8445,7 +8464,7 @@ def cc_settings(uid: int) -> dict:
         for cid, lang in premium.get("bridge", {}).get(c, {}).items():
             name = users_info.get(cid, {}).get("name") or f"Чат {cid}"
             chats.append({"chat": cid, "name": name, "lang": lang})
-    return {"connected": bool(conns), "full": bool(has_full_ai(uid)),
+    return {"connected": _cc_connected(uid), "full": bool(has_full_ai(uid)),
             "afk": {"on": bool(cfg), "mode": cfg["mode"] if cfg else "text",
                     "text": cfg.get("text", "") if cfg else "",
                     "since": fmt_ts(cfg.get("since")) if cfg else ""},
@@ -8460,6 +8479,8 @@ def cc_setsettings(uid: int, b: dict) -> str | None:
     if kind == "afk":
         conns = _cc_conns(uid)
         if not conns:
+            if _cc_connected(uid):
+                return "Бот подключён, но связь ещё не обновилась. Напиши любое сообщение в личном чате и попробуй снова"
             return "Сначала подключи бота: Настройки Telegram → Автоматизация чатов"
         mode = str(b.get("mode", "off"))
         text = str(b.get("text", "")).strip()[:300]
@@ -8773,6 +8794,7 @@ async def on_startup(bot: Bot) -> None:
         allowed_updates=dp.resolve_used_update_types(),
     )
     await restore_usage()
+    asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
 
@@ -8798,6 +8820,7 @@ def run_webhook() -> None:
 async def run_polling() -> None:
     await bot.delete_webhook()
     await restore_usage()
+    asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
