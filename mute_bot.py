@@ -4339,6 +4339,9 @@ def tut_kb(i: int) -> InlineKeyboardMarkup:
     rows = [nav]
     if i == TUT_COUNT - 1:
         rows.append([btn("💎 Что даёт Premium", "ad:view")])
+    url = owner_url()
+    if url:
+        rows.append([InlineKeyboardButton(text="🆘 Не получается? Напиши автору", url=url)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -6282,14 +6285,78 @@ START_SECTIONS["premium"] = ("💎 Для Premium", (
 START_ORDER = ["connect", "chat", "premium", "ai", "inline", "code", "create", "mute", "fun", "useful"]
 
 
+BOT_TITLE = os.getenv("BOT_TITLE", "Второй пилот")          # название в приветствии
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "").strip().lstrip("@")   # @username владельца для кнопки «Связь с автором»
+OWNER_ID = os.getenv("OWNER_ID", "").strip()                # или числовой id (если нет username)
+OWNER_BTN = os.getenv("OWNER_BTN", "👤 Связь с автором")
+
+
+def owner_url() -> str:
+    """Ссылка на профиль владельца для кнопки в меню. Пусто — кнопка не показывается.
+    Порядок: OWNER_USERNAME → OWNER_ID → @username из PAY_SUPPORT."""
+    if OWNER_USERNAME:
+        return f"https://t.me/{OWNER_USERNAME}"
+    if OWNER_ID.isdigit():
+        return f"tg://user?id={OWNER_ID}"
+    sup = (PAY_SUPPORT or "").strip()
+    if re.fullmatch(r"@[A-Za-z0-9_]{4,}", sup):
+        return "https://t.me/" + sup[1:]
+    return ""
+
+
+def start_connected(uid: int) -> bool:
+    """Бот уже подключён к аккаунту (или это админ / ИИ-чат открыт всем)."""
+    return (_ai_chat_allowed(uid) or uid in known_users["owners"]
+            or uid in known_users["conn"])
+
+
+def start_intro_new() -> str:
+    """Первое сообщение для того, кто ещё не подключил бота."""
+    return (
+        f"✈️ <b>{html_escape(BOT_TITLE)}</b>\n\n"
+        "Я ИИ-помощник для чатов и кода: отвечаю за тебя в переписке, веду АФК и пишу готовые файлы.\n\n"
+        "⚠️ <b>Сначала нужно подключить меня в «Автоматизации чатов»</b>\n"
+        "Настройки → Мой профиль → Автоматизация чатов → выбери меня. "
+        "Без этого я не вижу твои личные чаты и команды не работают. "
+        "Подключение — функция Telegram Business, нужен Telegram Premium.\n\n"
+        "Показываю по шагам с картинками 👇")
+
+
 def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Короткое стартовое меню: что нужно сейчас, без стены кнопок."""
+    from aiogram.types import WebAppInfo
+    rows: list[list[InlineKeyboardButton]] = []
+    title = f"✈️ <b>{html_escape(BOT_TITLE)}</b>\n\n"
+    if start_connected(uid):
+        text = title + "С чего начнём?"
+        rows.append([btn("💬 Просто поболтать", "st:chat"), btn("👨‍💻 Писать код", "st:code")])
+        rows.append([btn("🤖 ИИ в переписке", "st:ai"), btn("🎨 Картинки и голос", "st:create")])
+        if not has_full_ai(uid):
+            text += "\n\n💎 Premium открывает Claude Opus и выбор моделей: /premium"
+    else:
+        text = (title + "Команды работают в твоих личных чатах после подключения бота. "
+                "Это займёт минуту.")
+        rows.append([btn("🔌 Как подключить (с картинками)", "tut:0")])
+    if WEBHOOK_BASE:
+        rows.append([InlineKeyboardButton(text="📱 Открыть приложение",
+                                          web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))])
+    url = owner_url()
+    if url:
+        rows.append([InlineKeyboardButton(text=OWNER_BTN, url=url)])
+    rows.append([btn("📋 Все разделы и команды", "st:list")])
+    if is_panel_admin(uid):
+        rows.append([btn("🛠 Админ-панель", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def start_list_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Полный список разделов (прежнее стартовое меню)."""
     btns = [btn(START_SECTIONS[k][0], f"st:{k}") for k in START_ORDER]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.insert(0, [btn("📖 Обучение с картинками: как подключить", "tut:0")])
     rows.append([btn("📋 Все команды списком", "st:all")])
-    if is_panel_admin(uid):
-        rows.append([btn("🛠 Админ-панель", "adm:menu")])
-    return START_WELCOME, InlineKeyboardMarkup(inline_keyboard=rows)
+    rows.append([btn("⬅️ В меню", "st:menu")])
+    return "📋 <b>Все разделы</b>\n\nВыбери раздел, и я покажу команды 👇", InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def start_section(sec: str, uid: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -6307,7 +6374,12 @@ def start_section(sec: str, uid: int) -> tuple[str, InlineKeyboardMarkup]:
 @dp.callback_query(F.data.startswith("st:"))
 async def on_start_cb(cq: CallbackQuery) -> None:
     sec = cq.data.split(":", 1)[1]
-    text, kb = start_view(cq.from_user.id) if sec == "menu" else start_section(sec, cq.from_user.id)
+    if sec == "menu":
+        text, kb = start_view(cq.from_user.id)
+    elif sec == "list":
+        text, kb = start_list_view(cq.from_user.id)
+    else:
+        text, kb = start_section(sec, cq.from_user.id)
     if "{bot}" in text:
         try:
             text = text.replace("{bot}", (await bot.me()).username or "бот")
@@ -7079,13 +7151,17 @@ async def on_start(m: Message) -> None:
     uid = m.from_user.id
     await ref_credit(m)
     promo_unblock(uid)
-    await m.answer("⌨️ Кнопки внизу включены", reply_markup=main_kb(uid))
+    if start_connected(uid):
+        # уже подключён: одно короткое сообщение с кнопками внизу и меню
+        await m.answer(f"✈️ <b>{html_escape(BOT_TITLE)}</b>\nС возвращением! ⌨️ Кнопки внизу включены",
+                       reply_markup=main_kb(uid), parse_mode="HTML")
+    else:
+        # новичок: сначала «нужно подключить бота» и обучение картинками, затем меню
+        await m.answer(start_intro_new(), reply_markup=main_kb(uid), parse_mode="HTML")
+        await send_tutorial(m.chat.id)
     text, kb = start_view(uid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
-    if uid not in known_users["owners"] and uid not in known_users["conn"]:
-        await send_tutorial(m.chat.id)               # обучение картинками — тем, кто ещё не подключил бота
-    if not has_full_ai(uid):
-        await send_ad(uid, 0, optout_btn=False)      # сразу объявление о Premium
+    # реклама Premium теперь не идёт сразу после /start — её показывает обычная рассылка объявлений
 
 
 @dp.message(Command("id"), F.chat.type == "private")
