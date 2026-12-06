@@ -172,7 +172,9 @@ async function api(p,b){
   if(DEMO)return demo(p,b);
   let r;try{r=await fetch('/api/cc/'+p,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(b||{})})}
   catch(_){return{ok:false,error:'Нет связи с ботом'}}
-  try{return await r.json()}catch(_){return{ok:false,error:r.status===401?'Сессия устарела — закрой приложение и открой снова из бота':'Ошибка сервера ('+r.status+'), попробуй ещё раз'}}}
+  let tx='';try{tx=await r.text()}catch(_){}
+  try{return JSON.parse(tx)}catch(_){const sn=tx.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,140);
+    return{ok:false,error:(r.status===401?'Сессия устарела — закрой приложение и открой снова из бота':'Ошибка сервера ('+r.status+')'+(sn?': '+sn:'')+(r.status===403&&!sn?' — запрос перехватил хостинг или прокси, не сам бот':''))}}}
 function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
  {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
 function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+(EXT[l.toLowerCase()]||l):'')}
