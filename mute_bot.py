@@ -5162,8 +5162,8 @@ async def usable_models(force: bool = False) -> tuple[list[str], str | None]:
     ids, err = await fetch_model_ids()
     if err:
         return [], err
-    if "openrouter.ai" in cfg["url"]:
-        ok = ids                              # бесплатные уже отобраны по прайсу
+    if "openrouter.ai" in cfg["url"] or pid == "opus":
+        ok = ids                              # OpenRouter: бесплатные отобраны по прайсу; Opus Proxy: берём его каталог (пробы упираются в очередь и тратят лимит)
     else:
         sem = asyncio.Semaphore(5)
         async with aiohttp.ClientSession() as sess:
