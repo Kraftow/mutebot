@@ -19,6 +19,14 @@
   .фото промпт    — отредактировать фото по описанию (ответом на фото или в подписи к
                     своему фото), бесплатно через Cloudflare; в чате с ботом — просто
                     пришли фото с подписью
+  .улучши         — авто-улучшение фото: свет, цвет, резкость (ответом на фото)
+  .реставрация    — убрать царапины, пятна и шум со старого фото; «.реставрация цвет» —
+                    ещё и раскрасить чёрно-белое
+  .стилизация стиль — перерисовать фото: аниме, мульт, масло, акварель, карандаш, комикс,
+                    пиксель, киберпанк, импрессионизм, витраж (или свой стиль словами)
+  .фото (без текста, ответом на фото) — пришлю меню с кнопками в чат с ботом
+  В чате с ботом: фото без подписи — под ним появляются кнопки (улучшить, реставрация,
+  стили, своя правка)
   .видео промпт   — сгенерировать видео ИИ (только главные админы; сервис
                     выбирается инлайн-кнопками)
   .озвучь [текст] — озвучить текст (или сообщение, на которое ответил) голосовым
@@ -81,6 +89,7 @@ from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, LabeledPrice, MessageEntity,
                            PreCheckoutQuery, ReplyKeyboardMarkup, ReplyKeyboardRemove)
+from aiogram.types import ForceReply
 from aiogram.types import (ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
                            InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InputTextMessageContent)
 
@@ -95,6 +104,10 @@ HELP_CMDS = {".хелп", ".help", ".команды"}
 DRAW_CMDS = {".рисуй", ".draw", ".img"}
 VIDEO_CMDS = {".видео", ".video", ".vid"}
 EDIT_CMDS = {".фото", ".edit", ".правка"}
+ENHANCE_CMDS = {".улучши", ".улучшить", ".enhance"}
+RESTORE_CMDS = {".реставрация", ".реставрируй", ".restore"}
+STYLIZE_CMDS = {".стилизация", ".стилизуй", ".style"}      # «.стиль» занят: это тон сообщения (Premium)
+PHOTO_CMDS = ENHANCE_CMDS | RESTORE_CMDS | STYLIZE_CMDS
 TTS_CMDS = {".озвучь", ".say", ".tts"}
 EXPLAIN_CMDS = {".объясни", ".обьясни", ".обясни", ".explain"}   # с ъ, с ь и без
 FIX_CMDS = {".исправь", ".fix"}
@@ -417,6 +430,10 @@ HELP_TEXT = (
     ".рисуй промпт — нарисовать картинку\n"
     ".видео промпт — сгенерировать видео ИИ (только главные админы)\n"
     ".фото промпт ответом на фото — отредактировать фото по описанию\n"
+    ".фото ответом на фото (без текста) — меню с кнопками в чат с ботом\n"
+    ".улучши ответом на фото — авто-улучшение света, цвета и резкости\n"
+    ".реставрация [цвет] ответом на фото — убрать царапины, пятна, шум\n"
+    ".стилизация аниме|мульт|масло|акварель... ответом на фото — новый стиль\n"
     ".озвучь [текст] — озвучить текст голосовым\n"
     ".объясни ответом на сообщение — объяснение придёт в чат с ботом\n"
     ".исправь — исправить ошибки в твоём последнем сообщении\n"
@@ -1697,9 +1714,10 @@ async def img_cloudflare_edit(photo: bytes, prompt: str) -> bytes:
     raise RuntimeError(f"Cloudflare: {err or 'HTTP ' + str(status)}")
 
 
-async def edit_photo(file_id: str, prompt: str, owner_id: int) -> bytes:
-    """Скачивает фото, правит по промпту, возвращает готовую картинку."""
-    if EDIT_ENHANCE:
+async def edit_photo(file_id: str, prompt: str, owner_id: int, raw: bool = False) -> bytes:
+    """Скачивает фото, правит по промпту, возвращает готовую картинку.
+    raw=True — промпт уже готовый английский, ИИ его не переписывает."""
+    if EDIT_ENHANCE and not raw:
         better = await ask_ai([{"role": "user", "content": prompt[:500]}], AI_SYSTEM_EDIT,
                               uid=owner_id)
         if not better.startswith("⚠️"):
@@ -1724,8 +1742,14 @@ async def edit_cmd(m: Message) -> None:
     if not fid:
         await temp_notice(m, "⚠️ Ответь командой .фото описание на сообщение с фото")
         return
-    if not prompt:
-        await temp_notice(m, "⚠️ Напиши, что изменить: .фото сделай фон ночным")
+    if not prompt:                              # .фото без текста — меню с кнопками в чате с ботом
+        owner_id = await get_owner_id(conn_id)
+        try:
+            await send_photo_menu(owner_id, owner_id, fid)
+            await temp_notice(m, "🖼 Меню с кнопками отправил в чат с ботом")
+        except Exception as e:
+            print("Меню фото:", e)
+            await temp_notice(m, "⚠️ Напиши, что изменить: .фото сделай фон ночным")
         return
     owner_id = await get_owner_id(conn_id)
     left = edit_cooldown_left(owner_id)
@@ -1745,6 +1769,169 @@ async def edit_cmd(m: Message) -> None:
         mid = await set_text(conn_id, chat_id, msg_id,
                              f"⚠️ Не удалось отредактировать фото: {e}"[:300])
         asyncio.create_task(delete_later(conn_id, mid, 10))
+
+
+# --- .улучши / .реставрация / .стилизация (бесплатно) ---
+# .улучши — Pillow, без ИИ и лимитов; .реставрация и .стилизация — тот же Cloudflare FLUX.2 klein, что и .фото
+# (общий кулдаун EDIT_COOLDOWN и общий дневной лимит нейронов).
+PHOTO_KEEP = " Keep the same people, faces, expressions, pose and composition."
+PHOTO_STYLES: dict[str, tuple[str, tuple[str, ...], str]] = {
+    "anime": ("🎌 Аниме", ("аниме", "anime"),
+              "Redraw this photo as a high-quality anime illustration: clean line art, cel shading, vivid colors."),
+    "cartoon": ("🧸 3D-мульт", ("мульт", "мультфильм", "3d", "cartoon"),
+                "Turn this photo into a 3D animated cartoon: smooth rounded shapes, soft studio lighting, "
+                "stylized proportions, bright colors."),
+    "oil": ("🖼 Масло", ("масло", "маслом", "oil"),
+            "Repaint this photo as a classical oil painting on canvas with visible thick brush strokes and rich texture."),
+    "water": ("💧 Акварель", ("акварель", "watercolor"),
+              "Repaint this photo as a soft watercolor painting: light washes of color, paper texture, delicate edges."),
+    "sketch": ("✏️ Карандаш", ("карандаш", "эскиз", "набросок", "sketch"),
+               "Convert this photo into a detailed hand-drawn pencil sketch: black graphite on white paper, "
+               "fine hatching and shading."),
+    "comic": ("💥 Комикс", ("комикс", "comic"),
+              "Convert this photo into a comic book illustration: bold ink outlines, halftone dots, flat vivid colors."),
+    "pixel": ("👾 Пиксель-арт", ("пиксель", "пиксели", "pixel"),
+              "Convert this photo into retro pixel art: low resolution blocky pixels, limited color palette, "
+              "16-bit video game style."),
+    "neon": ("🌆 Киберпанк", ("киберпанк", "неон", "cyberpunk", "neon"),
+             "Restyle this photo as cyberpunk: neon pink and cyan lights, wet reflective surfaces, "
+             "futuristic night city atmosphere."),
+    "impr": ("🌅 Импрессионизм", ("импрессионизм", "impressionism"),
+             "Repaint this photo in the impressionist style: visible short brush strokes, soft blended light, "
+             "vibrant natural colors."),
+    "glass": ("🪟 Витраж", ("витраж", "glass"),
+              "Redraw this photo as a stained glass window: bold black lead lines, jewel-colored translucent glass segments."),
+}
+STYLE_LIST = ", ".join(v[1][0] for v in PHOTO_STYLES.values())
+RESTORE_PROMPT = ("Restore this old damaged photograph: remove scratches, dust, stains, creases, tears and noise, "
+                  "repair missing or damaged areas, reduce blur and sharpen fine details, recover natural contrast "
+                  "and tonality." + PHOTO_KEEP)
+RESTORE_COLOR = " Also colorize the photo with natural, realistic colors."
+PHOTO_WAIT = {"enhance": "✨ Улучшаю фото...", "restore": "🩹 Реставрирую фото...",
+              "style": "🎨 Рисую в новом стиле...", "edit": "🖼 Редактирую фото..."}
+enh_sem = asyncio.Semaphore(2)
+
+
+def style_key(arg: str) -> str | None:
+    a = arg.strip().lower()
+    for k, (_, aliases, _) in PHOTO_STYLES.items():
+        if a == k or a in aliases:
+            return k
+    return None
+
+
+def _enhance_sync(data: bytes) -> bytes:
+    """Авто-улучшение: растяжка контраста и яркости по яркостному каналу (цвета не плывут),
+    чуть больше насыщенности и мягкая резкость."""
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    w, h = im.size
+    if max(w, h) > 2560:                         # Telegram всё равно сожмёт, не гоняем лишнее
+        k = 2560 / max(w, h)
+        im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+    y, cb, cr = im.convert("YCbCr").split()
+    y = ImageOps.autocontrast(y, cutoff=0.5)
+    hist = y.histogram()
+    mean = sum(i * c for i, c in enumerate(hist)) / max(1, sum(hist))
+    if mean < 110:                               # тёмное фото — осветляем
+        g = max(0.65, mean / 110)
+    elif mean > 185:                             # пересвет — слегка затемняем
+        g = min(1.3, mean / 185)
+    else:
+        g = 1.0
+    if g != 1.0:
+        y = y.point([int(255 * (i / 255) ** g + 0.5) for i in range(256)])
+    im = Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
+    im = ImageEnhance.Color(im).enhance(1.12)
+    im = im.filter(ImageFilter.UnsharpMask(radius=1.6, percent=110, threshold=3))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=95, subsampling=0)
+    return out.getvalue()
+
+
+async def run_photo_tool(fid: str, kind: str, arg: str, uid: int) -> bytes:
+    """kind: enhance | restore | style | edit. Возвращает готовую картинку."""
+    if kind == "enhance":
+        file = await bot.get_file(fid)
+        buf = await bot.download_file(file.file_path)
+        try:
+            async with enh_sem:
+                return await asyncio.to_thread(_enhance_sync, buf.getvalue())
+        except ImportError:
+            raise RuntimeError("не установлен Pillow (pip install Pillow)")
+        except Exception as e:
+            raise RuntimeError(f"не удалось обработать картинку ({type(e).__name__})")
+    if kind == "restore":
+        low = arg.lower()
+        color = any(w in low for w in ("цвет", "color", "раскрас"))
+        return await edit_photo(fid, RESTORE_PROMPT + (RESTORE_COLOR if color else ""), uid, raw=True)
+    if kind == "style":
+        key = style_key(arg)
+        if key:
+            return await edit_photo(fid, PHOTO_STYLES[key][2] + PHOTO_KEEP, uid, raw=True)
+        return await edit_photo(fid, f"Перерисуй это фото в стиле: {arg}", uid)    # свой стиль — переводит ИИ
+    if kind == "edit":
+        return await edit_photo(fid, arg, uid)
+    raise RuntimeError("неизвестное действие")
+
+
+async def photo_tool_cmd(m: Message, kind: str) -> None:
+    """.улучши / .реставрация [цвет] / .стилизация стиль — ответом на фото или в подписи к своему фото."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    fid = photo_file_id(m) or photo_file_id(m.reply_to_message)
+    arg = cmd_arg(m)
+    if not fid:
+        await temp_notice(m, "⚠️ Ответь этой командой на сообщение с фото")
+        return
+    if kind == "style" and not arg:
+        await temp_notice(m, f"🎨 Напиши стиль: .стилизация аниме\nСтили: {STYLE_LIST}\nИли свой словами.", 15)
+        return
+    owner_id = await get_owner_id(conn_id)
+    cloud = kind != "enhance"
+    if cloud:
+        left = edit_cooldown_left(owner_id)
+        if left:
+            await temp_notice(m, f"⏳ Подожди ещё {left} сек.")
+            return
+        edit_last[owner_id] = time.time()
+    msg_id = await replace_text(m, PHOTO_WAIT[kind])
+    try:
+        data = await run_photo_tool(fid, kind, arg, owner_id)
+        await delete_msg(conn_id, msg_id, chat_id)
+        await bot.send_photo(chat_id, BufferedInputFile(data, "photo.jpg"),
+                             business_connection_id=conn_id)
+    except Exception as e:
+        if cloud:
+            edit_last.pop(owner_id, None)
+        mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось обработать фото: {e}"[:300])
+        asyncio.create_task(delete_later(conn_id, mid, 10))
+
+
+async def photo_job(chat_id: int, uid: int, fid: str, kind: str, arg: str = "") -> None:
+    """Обработка фото по кнопке в чате с ботом; результат приходит с тем же меню (можно крутить дальше)."""
+    cloud = kind != "enhance"
+    if cloud:
+        left = edit_cooldown_left(uid)
+        if left:
+            await bot.send_message(chat_id, f"⏳ Подожди ещё {left} сек.")
+            return
+        edit_last[uid] = time.time()
+    status = await bot.send_message(chat_id, PHOTO_WAIT[kind])
+    with contextlib.suppress(Exception):
+        await bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
+    try:
+        data = await run_photo_tool(fid, kind, arg, uid)
+        sent = await bot.send_photo(chat_id, BufferedInputFile(data, "photo.jpg"), caption="✅ Готово")
+        with contextlib.suppress(Exception):
+            tok = photo_menu_put(uid, sent.photo[-1].file_id)
+            await sent.edit_reply_markup(reply_markup=photo_menu_kb(tok))
+        with contextlib.suppress(Exception):
+            await status.delete()
+    except Exception as e:
+        if cloud:
+            edit_last.pop(uid, None)
+        with contextlib.suppress(Exception):
+            await status.edit_text(f"⚠️ Не удалось обработать фото: {e}"[:300])
 
 
 # --- .озвучь ---
@@ -2025,6 +2212,9 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(video_cmd(m))
         elif first in EDIT_CMDS:
             asyncio.create_task(edit_cmd(m))
+        elif first in PHOTO_CMDS:
+            asyncio.create_task(photo_tool_cmd(
+                m, "enhance" if first in ENHANCE_CMDS else "restore" if first in RESTORE_CMDS else "style"))
         elif first in TTS_CMDS:
             asyncio.create_task(tts_cmd(m))
         elif first in EXPLAIN_CMDS:
@@ -3429,7 +3619,7 @@ def cmd_feature(cmd: str) -> str | None:
     if cmd in {".курс", ".kurs", ".rates"}:
         return "rates"
     first = cmd.split(maxsplit=1)[0] if cmd else ""
-    for names, feat in ((DRAW_CMDS, "draw"), (EDIT_CMDS, "draw"), (TTS_CMDS, "tts"),
+    for names, feat in ((DRAW_CMDS, "draw"), (EDIT_CMDS, "draw"), (PHOTO_CMDS, "draw"), (TTS_CMDS, "tts"),
                         (EXPLAIN_CMDS, "explain"), (FIX_CMDS, "fix"),
                         (CODE_CMDS, "code")):
         if first in names:
@@ -6225,13 +6415,24 @@ START_SECTIONS: dict[str, tuple[str, str]] = {
         "• кнопка «Режим кода» внизу или /code — режим программиста\n"
         "• <code>/code вопрос</code> — разовый запрос\n"
         "• /codefile — как присылать код: файлом, в чате или авто")),
-    "create": ("🎨 Творчество", (
-        "🎨 <b>Картинки, видео, голос</b>\n\n"
+    "create": ("🖼 Картинки и фото", (
+        "🖼 <b>Картинки, фото, видео, голос</b>\n\n"
+        "📷 <b>Пришли мне любое фото без подписи</b>, и под ним появятся кнопки: "
+        "✨ улучшить, 🩹 реставрация (и с цветом), 🎨 стилизация, ✏️ своя правка. "
+        "Результат приходит с теми же кнопками, можно крутить дальше.\n\n"
+        "В личных чатах (ответом на фото):\n"
+        "<code>.улучши</code> — авто-улучшение света, цвета и резкости\n"
+        "<code>.реставрация</code> — уберёт царапины, пятна и шум со старого фото. "
+        "<code>.реставрация цвет</code> — ещё и раскрасит чёрно-белое\n"
+        "<code>.стилизация аниме</code> — перерисует фото: аниме, мульт, масло, акварель, карандаш, "
+        "комикс, пиксель, киберпанк, импрессионизм, витраж. Можно свой стиль словами\n"
+        "<code>.фото промпт</code> — отредактирует фото по описанию. "
+        "Просто <code>.фото</code> — пришлю меню с кнопками сюда\n\n"
         "<code>.рисуй промпт</code> — нарисует картинку по описанию\n"
-        "<code>.фото промпт</code> — отредактирует фото (ответом на фото или в подписи)\n"
         "<code>.видео промпт</code> — сгенерирует видео (только главные админы)\n"
         "<code>.озвучь текст</code> — озвучит текст или сообщение, на которое ответил\n\n"
-        "🖼 Можно прислать фото с подписью прямо мне, и я отредактирую его по описанию.")),
+        "🖼 Фото с подписью, присланное мне, редактируется по описанию. "
+        "Всё бесплатно, кроме .видео.")),
     "mute": ("🔇 Мут и спам", (
         "🔇 <b>Мут и спам</b>\n\n"
         "<code>.мут</code> — замутить собеседника: его сообщения удаляются, "
@@ -6264,7 +6465,7 @@ START_SECTIONS: dict[str, tuple[str, str]] = {
         "💬 <b>Чат с ИИ</b>\n\n"
         "Просто напиши мне любое сообщение здесь, и я отвечу.\n\n"
         "👨‍💻 Кнопка «Режим кода» внизу или /code — режим программиста: код в блоках с копированием или файлом\n"
-        "🖼 Фото с подписью — отредактирую по описанию\n"
+        "🖼 Фото без подписи — покажу кнопки: улучшить, реставрация, стили. С подписью — отредактирую по описанию\n"
         "/new — начать разговор заново")),
 }
 START_SECTIONS["premium"] = ("💎 Для Premium", (
@@ -6326,7 +6527,7 @@ def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     if start_connected(uid):
         text = title + "С чего начнём?"
         rows.append([btn("💬 Просто поболтать", "st:chat"), btn("👨‍💻 Писать код", "st:code")])
-        rows.append([btn("🤖 ИИ в переписке", "st:ai"), btn("🎨 Картинки и голос", "st:create")])
+        rows.append([btn("🤖 ИИ в переписке", "st:ai"), btn("🖼 Картинки и фото", "st:create")])
         if not has_full_ai(uid):
             text += "\n\n💎 Premium открывает Claude Opus и выбор моделей: /premium"
     else:
@@ -7966,6 +8167,28 @@ async def on_new(m: Message) -> None:
     await m.answer("🧹 Начали заново. О чём поговорим?", reply_markup=main_kb(m.from_user.id))
 
 
+async def _photo_reply_wait(m: Message) -> bool:
+    r = m.reply_to_message
+    return bool(r and m.from_user and (m.text or "").strip() and not m.text.startswith("/")
+                and (m.chat.id, r.message_id) in photo_reply_wait)
+
+
+@dp.message(F.chat.type == "private", F.text, _photo_reply_wait)
+async def on_photo_describe(m: Message) -> None:
+    """Ответ на вопрос «что изменить на фото?» после кнопки «Своя правка»."""
+    uid = m.from_user.id
+    tok = photo_reply_wait.pop((m.chat.id, m.reply_to_message.message_id), "")
+    ent = photo_menu.get(tok)
+    if not ent or ent[0] != uid:
+        await m.answer("Кнопки устарели — пришли фото ещё раз")
+        return
+    denied = _photo_denied(uid)
+    if denied:
+        await m.answer(denied)
+        return
+    await photo_job(m.chat.id, uid, ent[1], "edit", m.text.strip())
+
+
 @dp.message(F.chat.type == "private", F.text)
 async def on_private_text(m: Message) -> None:
     if (not AI_CHAT_FOR_ALL and m.from_user.id not in owners.values()
@@ -7994,18 +8217,131 @@ async def on_private_text(m: Message) -> None:
                        entities=ents if i == 0 else None, parse_mode=None)
 
 
-@dp.message(F.chat.type == "private", F.photo)
-async def on_private_photo(m: Message) -> None:
-    """Фото с подписью в чате с ботом — редактируем по описанию."""
+# ---------- Меню кнопок для фото ----------
+PHOTO_MENU_TEXT = "🖼 <b>Что сделать с фото?</b>"
+photo_menu: OrderedDict[str, tuple[int, str, float]] = OrderedDict()   # токен -> (uid, file_id, время)
+photo_reply_wait: dict[tuple[int, int], str] = {}                       # (чат, сообщение-вопрос) -> токен
+photo_albums: OrderedDict[str, float] = OrderedDict()
+
+
+def photo_menu_put(uid: int, fid: str) -> str:
+    tok = hashlib.md5(f"{uid}:{fid}:{time.time()}:{random.random()}".encode()).hexdigest()[:8]
+    photo_menu[tok] = (uid, fid, time.time())
+    while len(photo_menu) > 500:
+        photo_menu.popitem(last=False)
+    return tok
+
+
+def photo_menu_kb(tok: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("✨ Улучшить", f"ph:{tok}:enh")],
+        [btn("🩹 Реставрация", f"ph:{tok}:rest"), btn("🌈 Реставрация + цвет", f"ph:{tok}:restc")],
+        [btn("🎨 Стилизация", f"ph:{tok}:st"), btn("✏️ Своя правка", f"ph:{tok}:ed")],
+        [btn("✖️ Закрыть", f"ph:{tok}:x")],
+    ])
+
+
+def photo_styles_kb(tok: str) -> InlineKeyboardMarkup:
+    items = [btn(v[0], f"ph:{tok}:s:{k}") for k, v in PHOTO_STYLES.items()]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([btn("⬅️ Назад", f"ph:{tok}:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_photo_menu(chat_id: int, uid: int, fid: str) -> None:
+    """Присылает фото с меню кнопок (для .фото без текста в чужих чатах)."""
+    kb = photo_menu_kb(photo_menu_put(uid, fid))
+    try:
+        await bot.send_photo(chat_id, fid, caption=PHOTO_MENU_TEXT, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:                 # картинка, присланная файлом
+        await bot.send_document(chat_id, fid, caption=PHOTO_MENU_TEXT, reply_markup=kb, parse_mode="HTML")
+
+
+def _photo_denied(uid: int) -> str | None:
+    if not _ai_chat_allowed(uid):
+        return "Доступно только тем, кто подключил бота в «Автоматизации чатов»"
+    restr = get_restrictions(uid)
+    if "all" in restr or "draw" in restr:
+        return RESTRICTED_TEXT
+    return None
+
+
+@dp.callback_query(F.data.startswith("ph:"))
+async def on_photo_cb(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    parts = cq.data.split(":")
+    tok = parts[1] if len(parts) > 1 else ""
+    act = parts[2] if len(parts) > 2 else ""
+    ent = photo_menu.get(tok)
+    if not ent or ent[0] != uid:
+        await cq.answer("Кнопки устарели — пришли фото ещё раз", show_alert=True)
+        return
+    chat_id, msg_id = cq.message.chat.id, cq.message.message_id
+    if act == "x":
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat_id, msg_id)
+        await cq.answer()
+        return
+    if act in ("st", "back"):
+        with contextlib.suppress(TelegramBadRequest):
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=msg_id,
+                reply_markup=photo_styles_kb(tok) if act == "st" else photo_menu_kb(tok))
+        await cq.answer()
+        return
+    denied = _photo_denied(uid)
+    if denied:
+        await cq.answer(denied, show_alert=True)
+        return
+    fid = ent[1]
+    if act == "ed":
+        ask = await bot.send_message(
+            chat_id, "✏️ Напиши, что изменить на фото. Например: «сделай фон ночным городом».",
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Что изменить?"))
+        photo_reply_wait[(chat_id, ask.message_id)] = tok
+        while len(photo_reply_wait) > 300:
+            photo_reply_wait.pop(next(iter(photo_reply_wait)))
+        await cq.answer()
+        return
+    if act == "enh":
+        kind, arg = "enhance", ""
+    elif act == "rest":
+        kind, arg = "restore", ""
+    elif act == "restc":
+        kind, arg = "restore", "цвет"
+    elif act == "s" and len(parts) > 3 and parts[3] in PHOTO_STYLES:
+        kind, arg = "style", parts[3]
+    else:
+        await cq.answer()
+        return
+    await cq.answer("Работаю…")
+    asyncio.create_task(photo_job(chat_id, uid, fid, kind, arg))
+
+
+def _is_image_doc(m: Message) -> bool:
+    return bool(m.document and (m.document.mime_type or "").startswith("image/"))
+
+
+async def handle_private_photo(m: Message, fid: str) -> None:
+    """Фото в чате с ботом: с подписью — правка по описанию, без подписи — меню с кнопками."""
     uid = m.from_user.id
-    if (not AI_CHAT_FOR_ALL and uid not in owners.values() and uid not in ADMIN_IDS):
-        await m.answer("Редактирование фото доступно только тем, кто подключил бота "
+    if not _ai_chat_allowed(uid):
+        await m.answer("Работа с фото доступна только тем, кто подключил бота "
                        "в «Автоматизации чатов».")
+        return
+    if "draw" in get_restrictions(uid):
+        await m.answer(RESTRICTED_TEXT)
         return
     prompt = (m.caption or "").strip()
     if not prompt:
-        await m.answer("🖼 Пришли фото ещё раз с подписью — что на нём изменить. "
-                       "Например: «сделай фон ночным городом».")
+        if m.media_group_id:                   # альбом: меню только под первым фото
+            if m.media_group_id in photo_albums:
+                return
+            photo_albums[m.media_group_id] = time.time()
+            while len(photo_albums) > 200:
+                photo_albums.popitem(last=False)
+        await m.reply(PHOTO_MENU_TEXT, reply_markup=photo_menu_kb(photo_menu_put(uid, fid)),
+                      parse_mode="HTML")
         return
     left = edit_cooldown_left(uid)
     if left:
@@ -8015,12 +8351,22 @@ async def on_private_photo(m: Message) -> None:
     status = await m.answer("🖼 Редактирую фото...")
     await bot.send_chat_action(m.chat.id, ChatAction.UPLOAD_PHOTO)
     try:
-        data = await edit_photo(m.photo[-1].file_id, prompt, uid)
+        data = await edit_photo(fid, prompt, uid)
         await m.answer_photo(BufferedInputFile(data, "edit.jpg"))
         await status.delete()
     except Exception as e:
         edit_last.pop(uid, None)
         await status.edit_text(f"⚠️ Не удалось отредактировать фото: {e}"[:300])
+
+
+@dp.message(F.chat.type == "private", F.photo)
+async def on_private_photo(m: Message) -> None:
+    await handle_private_photo(m, m.photo[-1].file_id)
+
+
+@dp.message(F.chat.type == "private", _is_image_doc)
+async def on_private_image_doc(m: Message) -> None:
+    await handle_private_photo(m, m.document.file_id)
 
 
 async def cc_profile(uid: int) -> dict:
