@@ -66,7 +66,14 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-cache"})
 
     async def auth(req: web.Request):
-        u = _user(req.headers.get("X-Init-Data", ""), token)
+        init_data = req.headers.get("X-Init-Data", "")
+        if not init_data:                       # клиент шлёт initData в теле запроса (_init)
+            try:
+                b = await req.json()
+                init_data = b.get("_init", "") if isinstance(b, dict) else ""
+            except Exception:
+                init_data = ""
+        u = _user(init_data, token)
         return u["id"] if u else None
 
     async def env(req: web.Request) -> web.Response:
