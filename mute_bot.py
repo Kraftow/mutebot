@@ -271,6 +271,44 @@ def auth_headers(cfg: dict) -> dict:
     return h
 
 
+# ---------- Пул API-ключей (общие и личные ключи главных админов, автосмена при лимите) ----------
+from keypool import KeyPool, QUOTA_WORDS
+
+key_pool = KeyPool("key_pool.json", on_change=lambda: (sync_provider_keys(), schedule_usage_backup()))
+ENV_KEYS: dict[str, str | None] = {pid: c["key"] for pid, c in AI_PROVIDERS.items()}   # ключи из Render
+ai_last_status: contextvars.ContextVar = contextvars.ContextVar("ai_last_status", default=None)
+ai_last_tokens: contextvars.ContextVar = contextvars.ContextVar("ai_last_tokens", default=0)
+KEY_RETRY_CODES = (401, 403, 429, 500, 502, 503, 504)
+
+
+def sync_provider_keys() -> None:
+    """AI_PROVIDERS[pid]['key'] = ключ из Render, иначе первый включённый из пула (чтобы провайдер считался доступным)."""
+    for pid, cfg in AI_PROVIDERS.items():
+        pooled = next((k["key"] for k in key_pool.keys
+                       if k["pid"] == pid and k.get("enabled", True) and k["scope"] == "global"), None)
+        pooled = pooled or next((k["key"] for k in key_pool.keys
+                                 if k["pid"] == pid and k.get("enabled", True)), None)
+        cfg["key"] = ENV_KEYS.get(pid) or pooled
+
+
+def prov_global_ready(pid: str) -> bool:
+    """Провайдер можно ставить «для всех»: есть ключ в Render или общий ключ в пуле."""
+    return bool(ENV_KEYS.get(pid)) or any(
+        k["pid"] == pid and k.get("enabled", True) and k["scope"] == "global" for k in key_pool.keys)
+
+
+def ai_key_attempts(pid: str, cfg: dict, uid: int | None) -> list[tuple[str | None, str]]:
+    """Очередь (id ключа, ключ): личные ключи админа → общие из пула → ключ из Render."""
+    main = bool(uid) and uid in ADMIN_IDS
+    out = [(k["id"], k["key"]) for k in key_pool.candidates(pid, uid, cfg.get("model", ""), main)]
+    env = ENV_KEYS.get(pid)
+    if env and env not in [x[1] for x in out]:
+        out.append((None, env))
+    return out
+
+
+sync_provider_keys()
+
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
 # Расшифровка голосовых (.текст) — Whisper через тот же ключ Groq
@@ -652,6 +690,7 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
     headers = {"x-goog-api-key": cfg["key"]}
     models = [cfg["model"]] + [m for m in GEMINI_FALLBACKS if m != cfg["model"]]
     last_err = "неизвестная ошибка"
+    ai_last_status.set(None)
     per_try = min(timeout, GEMINI_TIMEOUT)
     deadline = time.time() + max(timeout, 45)
     try:
@@ -675,6 +714,8 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
                     text = "".join(p_.get("text", "") for p_ in parts).strip() or "…"
                     total = (data.get("usageMetadata") or {}).get("totalTokenCount")
                     record_usage(uid, {"usage": {"total_tokens": total}}, system, messages, text)
+                    ai_last_status.set(200)
+                    ai_last_tokens.set(total or 0)
                     if model != cfg["model"]:
                         print("Gemini: ответила запасная модель", model)
                     ai_model_used.set(model)
@@ -682,6 +723,7 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
                 err = data.get("error") if isinstance(data, dict) else data
                 code = err.get("code") if isinstance(err, dict) else None
                 last_err = (err.get("message") if isinstance(err, dict) else str(err)) or last_err
+                ai_last_status.set(code if isinstance(code, int) else None)
                 print("Ошибка Gemini:", model, code, last_err[:200])
                 if code in (404, 429, 500, 503, 504):
                     continue                             # перегрузка или нет модели — следующая
@@ -744,6 +786,34 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
         "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, *messages],
     }
+    attempts = ai_key_attempts(pid, cfg, uid)
+    if not attempts:
+        return "⚠️ Нет доступных API-ключей: все на паузе из-за лимита или отключены. Подожди минуту или добавь ключ в админке"
+    last = "⚠️ Ошибка ИИ: нет ответа"
+    for kid, key in attempts:
+        c2 = dict(cfg)
+        c2["key"] = key
+        ans = await _ask_with_key(pid, c2, payload, messages, system, uid, timeout)
+        status = ai_last_status.get()
+        if not ans.startswith("⚠️"):
+            if kid:
+                key_pool.mark_ok(kid, ai_last_tokens.get())
+            return ans
+        last = ans
+        retry = status in KEY_RETRY_CODES or any(w in ans.lower() for w in QUOTA_WORDS)
+        if kid and retry:
+            kind = key_pool.mark_fail(kid, status, ans)
+            print(f"Ключ {kid} ({pid}): {kind}, пробую следующий")
+        if not retry:
+            return ans                      # ошибка не из-за ключа (плохой запрос и т.п.) — другой ключ не поможет
+    return last
+
+
+async def _ask_with_key(pid: str, cfg: dict, payload: dict, messages: list[dict], system: str,
+                        uid: int | None, timeout: int) -> str:
+    """Один запрос к провайдеру с конкретным ключом. Статус ответа кладёт в ai_last_status."""
+    ai_last_status.set(None)
+    ai_last_tokens.set(0)
     if pid == "gemini":                      # ключи AQ. работают только через родной API Gemini
         return await ask_gemini(cfg, messages, system, uid, timeout)
     headers = auth_headers(cfg)
@@ -763,6 +833,7 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
                 await asyncio.sleep(2 + 2 * _try)       # прокси ещё держит прошлый запрос — ждём и повторяем
                 continue
             break
+        ai_last_status.set(http_status)
         # Gemini при ошибках отдаёт список [{"error": {...}}]
         if isinstance(data, list):
             data = data[0] if data else {}
@@ -779,6 +850,7 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
             return f"⚠️ Ошибка ИИ ({http_status}): {err}"
         answer = (data["choices"][0]["message"]["content"] or "").strip() or "…"
         record_usage(uid, data, system, messages, answer)
+        ai_last_tokens.set((data.get("usage") or {}).get("total_tokens") or 0)
         if pid == "opus":
             opus_track(uid, data, system, messages, answer)
         return answer
@@ -2093,7 +2165,7 @@ ai_choice: dict = _read_json(AI_CHOICE_FILE, {})     # {"id": "gemini"} — об
 def current_ai_id() -> str:
     pid = ai_choice.get("id", "main")
     cfg = AI_PROVIDERS.get(pid)
-    return pid if cfg and cfg["key"] else "main"      # ключ пропал — возвращаемся на основной
+    return pid if cfg and cfg["key"] and prov_global_ready(pid) else "main"   # ключ пропал — на основной
 
 
 def current_ai() -> dict:
@@ -2387,7 +2459,7 @@ _archives: list[int] = []
 _last_archive = 0.0
 _backup_lock = asyncio.Lock()
 _STATE_KEYS = {"ai_usage", "ai_choice", "opus_usage", "premium", "known_users", "users_info", "restrictions",
-               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache"}
+               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache", "key_pool"}
 
 
 def _backup_chat() -> int | None:
@@ -2453,7 +2525,8 @@ def _build_state() -> str:
     state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage, "premium": premium,
              "known_users": {k: sorted(v) for k, v in known_users.items()}, "users_info": users_info,
              "restrictions": restrictions, "sub_admins": sub_admins, "ex_admins": sorted(ex_admins),
-             "afk": afk, "muted": muted, "code_mode": sorted(code_mode), "msg_cache": cache}
+             "afk": afk, "muted": muted, "code_mode": sorted(code_mode), "msg_cache": cache,
+             "key_pool": key_pool.export()}
     body = json.dumps(state, ensure_ascii=False)
     while len(body.encode("utf-8")) > BACKUP_MAX_BYTES and cache:    # слишком большой файл не скачать при старте
         del cache[: max(1, len(cache) // 5)]                          # режем самые старые сообщения кэша
@@ -2565,6 +2638,9 @@ def _apply_state(data: dict, overwrite: bool = False) -> list[str]:
         apply_premium_settings()
     fill("opus_usage", opus_usage, OPUS_USAGE_FILE)
     fill("ai_choice", ai_choice, AI_CHOICE_FILE)
+    if isinstance(data.get("key_pool"), dict) and key_pool.import_state(data["key_pool"], overwrite):
+        sync_provider_keys()
+        done.append("key_pool")
     fill("users_info", users_info, INFO_FILE)
     fill("restrictions", restrictions, RESTR_FILE)
     fill("sub_admins", sub_admins, ADMINS_FILE)
@@ -5783,7 +5859,11 @@ def audience(aud: str) -> list[int]:
     else:
         ids = all_user_ids()
     banned = {int(k) for k, v in restrictions.items() if k.isdigit() and "all" in v}
-    return sorted(ids - ADMIN_IDS - banned)
+    ids = ids - ADMIN_IDS - banned
+    if aud in ("p", "f"):                          # только из мини-приложения: Premium / без Premium
+        now = time.time()
+        ids = {u for u in ids if (premium_until(u) > now) == (aud == "p")}
+    return sorted(ids)
 
 
 async def run_broadcast(admin_id: int, ids: list[int], text: str) -> None:
@@ -7972,12 +8052,182 @@ def _cc_user(t: int) -> dict:
             "chat": t in known_users["chat"], "restricted": bool(restrictions.get(str(t)))}
 
 
+# ---------- Рассылка из админ-панели (прогресс, отмена, история) ----------
+BC_AUD_NAMES = {"a": "Всем", "c": "Подключившим бота", "h": "Писавшим боту", "p": "С Premium", "f": "Без Premium"}
+BC_MAX_LEN = 4000
+BC_LOG_FILE = "broadcast_log.json"
+bc_log: list[dict] = _read_json(BC_LOG_FILE, [])
+bc_job: dict | None = None
+
+
+def _bc_view(j: dict | None) -> dict | None:
+    if not j:
+        return None
+    return {k: j[k] for k in ("id", "aud", "total", "ok", "fail", "blocked", "done", "cancelled", "started",
+                               "by", "text")} | {"aud_name": BC_AUD_NAMES.get(j["aud"], j["aud"])}
+
+
+def _bc_payload() -> dict:
+    return {"counts": {a: len(audience(a)) for a in BC_AUD_NAMES}, "names": BC_AUD_NAMES,
+            "job": _bc_view(bc_job), "log": [_bc_view(x) for x in reversed(bc_log[-10:])],
+            "max": BC_MAX_LEN}
+
+
+async def _bc_run(job: dict, ids: list[int], text: str) -> None:
+    for u in ids:
+        if job["cancelled"]:
+            break
+        try:
+            try:
+                await bot.send_message(u, text)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                await bot.send_message(u, text)
+            job["ok"] += 1
+        except TelegramForbiddenError:
+            job["blocked"] += 1                  # заблокировал бота
+        except Exception:
+            job["fail"] += 1
+        await asyncio.sleep(BC_DELAY)
+    job["done"] = True
+    bc_log.append(_bc_view(job) | {"text": job["text"]})
+    del bc_log[:-30]
+    with contextlib.suppress(Exception):
+        _write_json(BC_LOG_FILE, bc_log)
+    with contextlib.suppress(Exception):
+        sent = "отменена" if job["cancelled"] else "завершена"
+        await bot.send_message(job["by"], f"📢 Рассылка {sent}\n✅ Доставлено: {job['ok']}\n"
+                                          f"🚫 Заблокировали бота: {job['blocked']}\n❌ Ошибок: {job['fail']}")
+
+
+async def _cc_bcact(uid: int, act: str, b: dict) -> dict:
+    global bc_job
+    def reply(msg: str) -> dict:
+        return {"ok": True, "msg": msg, "bc": _bc_payload()}
+    if act == "bc_status":
+        return reply("")
+    if act == "bc_cancel":
+        if bc_job and not bc_job["done"]:
+            bc_job["cancelled"] = True
+            return reply("Останавливаю рассылку…")
+        return {"ok": False, "error": "Сейчас ничего не отправляется"}
+    text = str(b.get("text", "")).strip()
+    if not text:
+        return {"ok": False, "error": "Напиши текст сообщения"}
+    if len(text) > BC_MAX_LEN:
+        return {"ok": False, "error": f"Слишком длинно: максимум {BC_MAX_LEN} символов"}
+    if act == "bc_test":
+        try:
+            await bot.send_message(uid, "🧪 Тест рассылки:\n\n" + text)
+        except Exception as e:
+            return {"ok": False, "error": f"Не получилось отправить: {e}"[:160]}
+        return reply("Тест отправлен тебе в личку")
+    if act == "bc_start":
+        aud = str(b.get("aud", ""))
+        if aud not in BC_AUD_NAMES:
+            return {"ok": False, "error": "Выбери, кому отправить"}
+        if bc_job and not bc_job["done"]:
+            return {"ok": False, "error": "Другая рассылка ещё идёт — дождись или отмени её"}
+        ids = audience(aud)
+        if not ids:
+            return {"ok": False, "error": "В этой группе нет получателей"}
+        bc_job = {"id": int(time.time()), "aud": aud, "total": len(ids), "ok": 0, "fail": 0, "blocked": 0,
+                  "done": False, "cancelled": False, "started": int(time.time()), "by": uid,
+                  "text": text[:160]}
+        asyncio.create_task(_bc_run(bc_job, ids, text))
+        return reply(f"Рассылка запущена: {len(ids)} получателей")
+    return {"ok": False, "error": "Неизвестное действие"}
+
+
+def _cc_keys_payload(uid: int) -> dict:
+    """Ключи (замаскированные) и список провайдеров для вкладки «Ключи». Только главным админам."""
+    provs = [{"pid": pid, "label": c["label"], "model": c["model"], "env": bool(ENV_KEYS.get(pid))}
+             for pid, c in AI_PROVIDERS.items()]
+    return {"keys": key_pool.view(uid, True), "providers": provs}
+
+
+async def _cc_key_probe(pid: str, key: str, model: str = "") -> str:
+    """'ok' | 'bad' | 'auth' — пробный запрос в 1 слово через тот же probe_model, что и в панели."""
+    cfg = dict(AI_PROVIDERS[pid])
+    cfg["key"] = key
+    async with aiohttp.ClientSession() as sess:
+        return await probe_model(sess, cfg, pid, model or cfg["model"])
+
+
+PROBE_TEXT = {"ok": "работает ✅", "auth": "ключ не принят провайдером ❌",
+              "bad": "нет доступа к модели или лимит ⚠️"}
+
+
+async def _cc_keyact(uid: int, act: str, b: dict) -> dict:
+    """Действия с пулом ключей. Личные ключи видит и меняет только владелец, общие — любой главный админ."""
+    def reply(msg: str, **extra) -> dict:
+        return {"ok": True, "msg": msg, "keys": key_pool.view(uid, True), **extra}
+
+    def own(kid) -> dict | None:
+        k = key_pool.get(str(kid or ""))
+        return k if k and (k["scope"] == "global" or k["owner"] == uid) else None
+
+    if act == "key_add":
+        pid = str(b.get("pid", ""))
+        if pid not in AI_PROVIDERS:
+            return {"ok": False, "error": "Неизвестный провайдер"}
+        scope = "personal" if b.get("scope") == "personal" else "global"
+        key, model = str(b.get("key", "")).strip(), str(b.get("model", "")).strip()[:80]
+        if b.get("test", True):
+            res = await _cc_key_probe(pid, key, model)
+            if res == "auth":
+                return {"ok": False, "error": "Провайдер не принял этот ключ — не добавляю"}
+        else:
+            res = "skip"
+        try:
+            item = key_pool.add(pid, key, uid, scope, str(b.get("label", "")), model)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        warn = " (но модель сейчас не отвечает — проверь лимит)" if res == "bad" else ""
+        return reply(f"Ключ добавлен{warn}", added=item["id"])
+    if act == "key_del":
+        k = own(b.get("id"))
+        return reply("Ключ удалён") if k and key_pool.remove(k["id"]) else {"ok": False, "error": "Ключ не найден"}
+    if act == "key_toggle":
+        k = own(b.get("id"))
+        if not k:
+            return {"ok": False, "error": "Ключ не найден"}
+        on = bool(b.get("enabled"))
+        key_pool.update(k["id"], enabled=on)
+        return reply("Ключ включён" if on else "Ключ отключён")
+    if act == "key_edit":
+        k = own(b.get("id"))
+        if not k:
+            return {"ok": False, "error": "Ключ не найден"}
+        key_pool.update(k["id"], label=str(b.get("label", k["label"]))[:40],
+                        model=str(b.get("model", k["model"])).strip()[:80])
+        return reply("Сохранено")
+    if act == "key_test":
+        k = own(b.get("id"))
+        if not k:
+            return {"ok": False, "error": "Ключ не найден"}
+        res = await _cc_key_probe(k["pid"], k["key"], k["model"])
+        if res == "ok":
+            key_pool.mark_ok(k["id"])
+        elif res == "auth":
+            key_pool.mark_fail(k["id"], 401, "проверка: ключ не принят")
+        return reply(f"Проверка: {PROBE_TEXT.get(res, res)}", result=res)
+    if act == "key_reset":
+        n = key_pool.reset_cooldowns(str(b.get("pid") or "") or None)
+        return reply(f"Пауз снято: {n}")
+    return {"ok": False, "error": "Неизвестное действие"}
+
+
 def cc_admin(uid: int, brief: bool = False) -> dict | None:
     """Мини-админка: None, если не админ. Права — те же, что в админ-панели бота."""
     if not is_panel_admin(uid):
         return None
     perms = list(PERMS) if is_main(uid) else list(sub_admins.get(str(uid), []))
     out = {"main": is_main(uid), "perms": perms}
+    if not brief and is_main(uid):
+        out.update(_cc_keys_payload(uid))
+    if not brief and has_perm(uid, "bc"):
+        out["bc"] = _bc_payload()
     if brief or not has_perm(uid, "stats"):
         return out
     users = [u for u in all_user_ids() if u not in ADMIN_IDS]
@@ -8023,6 +8273,10 @@ async def cc_adminact(uid: int, b: dict) -> dict:
         code_history.clear()
         history.clear()
         return {"ok": True, "msg": f"Сброшено ИИ-диалогов: {n}"}
+    if act.startswith("bc_"):
+        return await _cc_bcact(uid, act, b) if has_perm(uid, "bc") else no
+    if act.startswith("key_"):
+        return await _cc_keyact(uid, act, b) if is_main(uid) else no
     if act in ("find", "grant", "revoke"):
         if (act == "find" and not has_perm(uid, "users")) or (act != "find" and not is_main(uid)):
             return no

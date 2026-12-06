@@ -117,6 +117,14 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mu);margin-right:7px}.dot.on{background:var(--ok)}
 .xb{padding:2px 8px;border-radius:7px;border:1px solid var(--ln);color:var(--err);font-size:12px;font-weight:500;cursor:pointer}
 .danger{border-color:#ff7a8a55;color:var(--err)}
+.km{color:var(--mu);font:12px var(--mono);margin:3px 0;word-break:break-all}
+.ke{color:var(--err);font-size:12px;margin:4px 0;word-break:break-word}
+.bd{font:600 11px var(--mono);padding:2px 8px;border-radius:20px;border:1px solid var(--ln);white-space:nowrap}
+.bd.ok{color:var(--ok);border-color:var(--ok)}.bd.cool{color:var(--gold);border-color:var(--gold)}.bd.off{color:var(--err);border-color:var(--err)}
+.sm{padding:8px 4px;font-size:13px}.kb{margin-top:8px}.kb .ghost{min-width:0}
+select.sq{appearance:none;-webkit-appearance:none}
+.pg{height:8px;border-radius:6px;background:var(--ln);overflow:hidden;margin:10px 0 6px}.pg i{display:block;height:100%;background:var(--gold);transition:width .4s}
+.hi{padding:9px 0;border-top:1px solid var(--ln);font-size:13px}.hi:first-child{border-top:0}.hi small{color:var(--mu);display:block;font:12px var(--mono);margin-top:2px}
 :root[data-th=light]{--bg:#f6f5fa;--bg2:#ffffff;--ln:#dcd8e8;--tx:#1d1b2a;--mu:#6b6782;--gold:#b9741c;--vio:#6a58e6;--ok:#198a5f;--err:#d33a4f;--code:#2b2840;--hc:#8a8aa3;--hs:#13804f;--hn:#c2570f;--hk:#6a3fd1;--hf:#1565c0;--ht:#c2185b;color-scheme:light}
 :root[data-th=light] #drawer{background:#0006}
 :root[data-th=light] .file{border-left-color:var(--gold)}
@@ -437,7 +445,7 @@ function drawSt(){
   else h+=`<div>${d.personas.map(p=>`<button class="pill${d.persona===p.v?' on':''}" data-pk="${p.k}">${esc(p.t)}</button>`).join('')}</div>
     <textarea class=ta id=pt maxlength=${d.persona_max} placeholder="Или опиши свой стиль ответов">${esc(d.persona)}</textarea>
     <div class=two style="margin-top:8px"><button class="ghost g2" data-ps>Сохранить</button><button class=ghost data-poff>Сбросить</button></div>`;
-  h+='</div>'+(ADM?'<button class=ghost style="width:100%;margin-top:6px" data-adm>🛡 Мини-админка</button>':'');
+  h+='</div>'+(ADM?'<button class=ghost style="width:100%;margin-top:6px" data-adm>🛡 Админ-панель</button>':'');
   $('#st').innerHTML=h}
 $('#st').addEventListener('click',async e=>{
   const g=k=>e.target.closest('['+k+']');hap();
@@ -466,21 +474,34 @@ $('#st').addEventListener('click',async e=>{
   if(g('data-ur'))return ask('Отозвать Premium у '+UU.id+'?',async()=>{
     const r=await api('adminact',{act:'revoke',uid:UU.id});toast(r.ok?r.msg:r.error||'Не удалось');if(r.ok){UU=r.user;drawUser()}})});
 
-/* ===== 6. мини-админка ===== */
+/* ===== 6. админ-панель: обзор · ключи · люди ===== */
+let ASUB='over',EK=null,KF={pid:'',scope:'global',label:'',model:''};
+const escA=v=>esc(String(v==null?'':v)).replace(/"/g,'&quot;');
 async function adminView(){
   const el=$('#st');el.innerHTML='<button class=back data-sb>‹ Настройки</button><p class=note>Загружаю…</p>';let d;
   try{d=await api('admin')}catch(e){d={ok:false}}
   if(!d.ok){SSUB='main';el.innerHTML='<p class=note>Нет доступа к админке.</p>';return}
   AD=d;drawAdmin()}
 function drawAdmin(){
-  const d=AD,s=d.stats,P=k=>d.perms.includes(k);
-  let h=`<button class=back data-sb>‹ Настройки</button><div class=gh><h2>Мини-админка</h2><p>${d.main?'Главный админ · все права':'Админ · прав: '+d.perms.length}</p></div>`;
+  const d=AD,P=k=>d.perms.includes(k);
+  const secs=[['over','Обзор'],...(P('bc')?[['bc','Рассылка']]:[]),...(d.main?[['keys','Ключи']]:[]),...(P('users')?[['users','Люди']]:[])];
+  if(!secs.some(x=>x[0]===ASUB))ASUB='over';
+  $('#st').innerHTML=`<button class=back data-sb>‹ Настройки</button><div class=gh><h2>Админ-панель</h2><p>${d.main?'Главный админ · все права':'Админ · прав: '+d.perms.length}</p></div>
+    <div class=seg id=asec>${secs.map(x=>`<button data-as=${x[0]} class="${ASUB===x[0]?'on':''}">${x[1]}</button>`).join('')}</div><div id=abody></div>`;
+  drawASec()}
+function drawASec(){
+  const d=AD,s=d.stats,P=k=>d.perms.includes(k),b=$('#abody');if(!b)return;let h='';
+  bcStop();
+  if(ASUB==='keys')return drawKeysSec();
+  if(ASUB==='bc')return drawBcSec();
+  if(ASUB==='users'){
+    b.innerHTML='<div class=two><input class=sq id=uid inputmode=numeric placeholder="Telegram ID" style="margin:0;flex:1"><button class="ghost g2" data-find style="flex:none;padding:0 18px">Найти</button></div><div id=ures></div>';
+    if(UU)drawUser();return}
   if(s)h+=`<div class=stat>${[['Пользователей',nf(s.users)],['Подключили бота',nf(s.connected)],['Писали боту',nf(s.chat)],['С ограничениями',nf(s.restricted)],['Токенов сегодня',nf(s.tokens)],['АФК включён',nf(s.afk)],['Замучено чатов',nf(s.muted)],['Спам-задач',nf(s.spam)]].map(x=>`<div><b>${x[1]}</b><small>${x[0]}</small></div>`).join('')}</div><p class=note>Аптайм ${esc(s.uptime)} · режим ${esc(s.mode)}</p>`;
   else h+='<p class=note>Статистика скрыта: нет права «Статистика».</p>';
   const act=[['mutes_clear','🧹 Снять все муты','mutes','Снять все муты?'],['spam_stop','🛑 Остановить спам','spam','Остановить все спам-задачи?'],['aireset','♻️ Сбросить ИИ-диалоги','ai','Сбросить все ИИ-диалоги?']].filter(x=>P(x[2]));
   if(act.length)h+='<h3 class=sh>Действия</h3>'+act.map(x=>`<button class="ghost danger" style="width:100%;margin-bottom:8px" data-aa="${x[0]}" data-q="${x[3]}">${x[1]}</button>`).join('');
-  if(P('users'))h+='<h3 class=sh>Пользователь</h3><div class=two><input class=sq id=uid inputmode=numeric placeholder="Telegram ID" style="margin:0;flex:1"><button class="ghost g2" data-find style="flex:none;padding:0 18px">Найти</button></div><div id=ures></div>';
-  $('#st').innerHTML=h;if(UU)drawUser()}
+  b.innerHTML=h}
 function drawUser(){
   const u=UU,box=$('#ures');if(!box)return;
   const pl={admin:'админ',premium:'Premium до '+u.until,free:'бесплатный'}[u.plan];
@@ -488,7 +509,107 @@ function drawUser(){
     <div class=rw><span>Подключил бота</span><b>${u.connected?'да':'нет'}</b></div><div class=rw><span>Ограничения</span><b>${u.restricted?'есть':'нет'}</b></div>`
     +(AD.main?'<div class=two style="margin-top:8px"><button class=ghost data-ug=7>+7 дн.</button><button class=ghost data-ug=30>+30 дн.</button><button class="ghost danger" data-ur>Отозвать</button></div>':'')+'</div>'}
 
+/* --- раздел «Рассылка» --- */
+let BCS={aud:'a',text:''},BCT=null;
+const bcStop=()=>{if(BCT){clearInterval(BCT);BCT=null}};
+const tfmt=t=>{try{return new Date(t*1000).toLocaleString('ru',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}catch(_){return''}};
+function drawBcSec(){
+  const bc=AD.bc;if(!bc){$('#abody').innerHTML='<p class=note>Нет права на рассылку.</p>';return}
+  const names=bc.names||{};
+  $('#abody').innerHTML=`<div class=box2><div class=rw><span>Кому отправить</span></div><div>${Object.keys(names).map(a=>`<button class="pill${BCS.aud===a?' on':''}" data-bca=${a}>${esc(names[a])} · ${nf(bc.counts[a]||0)}</button>`).join('')}</div>
+  <textarea class=ta id=bct maxlength=${bc.max} style="min-height:120px" placeholder="Текст сообщения. Обычный текст, без разметки.">${esc(BCS.text)}</textarea>
+  <p class=note style="margin:6px 2px 8px"><span id=bcn>${BCS.text.length}</span> / ${bc.max}</p>
+  <div class=two><button class=ghost data-bctest>🧪 Тест мне</button><button class="ghost g2" data-bcgo id=bcgo>Отправить</button></div></div>
+  <div id=bcjob></div><h3 class=sh>История</h3><div class=box2 id=bclog></div>`;
+  drawBcJob();drawBcLog()}
+function drawBcJob(){
+  const el=$('#bcjob');if(!el)return bcStop();const j=AD.bc&&AD.bc.job;
+  const go=$('#bcgo');if(go)go.disabled=!!(j&&!j.done);
+  if(!j){el.innerHTML='';return}
+  const n=j.ok+j.fail+j.blocked,pc=j.total?Math.round(n*100/j.total):100;
+  el.innerHTML=`<div class=box2><div class=rw><b style="font-family:var(--sans)">${j.done?(j.cancelled?'⏹ Остановлена':'✅ Рассылка завершена'):'📤 Идёт рассылка…'}</b><span>${esc(j.aud_name)}</span></div>
+  <div class=pg><i style="width:${pc}%"></i></div>
+  <div class=km>${nf(n)} из ${nf(j.total)} · ✅ ${nf(j.ok)} · 🚫 заблокировали ${nf(j.blocked)} · ❌ ошибок ${nf(j.fail)}</div>
+  ${j.done?'':'<button class="ghost danger sm" style="width:100%;margin-top:8px" data-bccancel>Остановить</button>'}</div>`;
+  if(!j.done&&!BCT)BCT=setInterval(bcPoll,2000);if(j.done)bcStop()}
+function drawBcLog(){
+  const el=$('#bclog');if(!el)return;const l=(AD.bc&&AD.bc.log)||[];
+  el.innerHTML=l.length?l.map(x=>`<div class=hi>${esc(x.text||'')}<small>${tfmt(x.started)} · ${esc(x.aud_name)} · доставлено ${nf(x.ok)} из ${nf(x.total)}${x.cancelled?' · остановлена':''}</small></div>`).join(''):'<p class=note style="margin:0">Рассылок пока не было.</p>'}
+async function bcPoll(){
+  if(!$('#bcjob'))return bcStop();let r;try{r=await api('adminact',{act:'bc_status'})}catch(_){return}
+  if(r&&r.ok&&r.bc){AD.bc=r.bc;drawBcJob();drawBcLog()}}
+$('#st').addEventListener('input',e=>{if(e.target.id==='bct'){BCS.text=e.target.value;const n=$('#bcn');if(n)n.textContent=BCS.text.length}});
+$('#st').addEventListener('click',async e=>{
+  const g=k=>e.target.closest('['+k+']');
+  const ba=g('data-bca');if(ba){hap();BCS.aud=ba.dataset.bca;document.querySelectorAll('[data-bca]').forEach(b=>b.classList.toggle('on',b===ba));return}
+  const bcall=async(b,btn)=>{let r;try{r=await api('adminact',b)}catch(_){toast('Нет связи с ботом');return null}
+    toast(r.ok?(r.msg||'Готово'):r.error||'Не удалось');if(r.ok&&r.bc){AD.bc=r.bc;drawBcJob();drawBcLog()}return r};
+  if(g('data-bctest')){hap();if(!BCS.text.trim())return toast('Напиши текст сообщения');return void bcall({act:'bc_test',text:BCS.text})}
+  if(g('data-bcgo')){hap();if(!BCS.text.trim())return toast('Напиши текст сообщения');
+    const n=(AD.bc.counts||{})[BCS.aud]||0;
+    return ask('Отправить сообщение: '+AD.bc.names[BCS.aud]+' ('+n+' чел.)? Это нельзя отменить для уже доставленных.',()=>bcall({act:'bc_start',aud:BCS.aud,text:BCS.text}))}
+  if(g('data-bccancel')){hap();return void bcall({act:'bc_cancel'})}
+});
+
+/* --- раздел «Ключи» --- */
+function drawKeysSec(){
+  const d=AD,ks=d.keys||[],pv=d.providers||[],n={ok:0,cool:0,off:0};ks.forEach(k=>n[k.state]++);
+  if(!KF.pid&&pv.length)KF.pid=pv[0].pid;
+  let h=`<div class=stat>${[['Всего ключей',ks.length],['Работают',n.ok],['На паузе',n.cool],['Отключены',n.off]].map(x=>`<div><b>${x[1]}</b><small>${x[0]}</small></div>`).join('')}</div>
+  <p class=note>Ключи одного провайдера используются по очереди. Когда у ключа кончается лимит, бот сам берёт следующий. 🔒 Личный ключ работает только для твоих запросов и идёт раньше общих.</p>
+  <h3 class=sh>Добавить ключ</h3><div class=box2>
+  <select class=sq id=kpid data-kf=pid>${pv.map(p=>`<option value="${escA(p.pid)}"${p.pid===KF.pid?' selected':''}>${esc(p.label)}${p.env?' · ключ в Render есть':''}</option>`).join('')}</select>
+  <input class=sq id=kkey type=password autocomplete=off autocapitalize=off spellcheck=false placeholder="API-ключ">
+  <input class=sq data-kf=label maxlength=40 placeholder="Название (необязательно)" value="${escA(KF.label)}">
+  <input class=sq data-kf=model maxlength=80 placeholder="Только для модели (пусто — для любой)" value="${escA(KF.model)}">
+  <div class=seg style="margin-top:0"><button data-ksc=global class="${KF.scope==='global'?'on':''}">🌐 Для всех</button><button data-ksc=personal class="${KF.scope==='personal'?'on':''}">🔒 Личный</button></div>
+  <button class="ghost g2" style="width:100%;margin-top:6px" data-kadd>Проверить и добавить</button></div>
+  <h3 class=sh>Ключи</h3><div id=klist></div>`;
+  $('#abody').innerHTML=h;drawKList()}
+const fmtLeft=t=>t>=3600?Math.round(t/3600)+' ч':t>=60?Math.round(t/60)+' мин':t+' с';
+function drawKList(){
+  const box=$('#klist');if(!box)return;const ks=AD.keys||[],pl={};(AD.providers||[]).forEach(p=>pl[p.pid]=p.label);
+  if(!ks.length){box.innerHTML='<p class=note>Ключей в пуле пока нет. Бот работает на ключах из Render (если они заданы).</p>';return}
+  const bd={ok:['ok','Работает'],cool:['cool','Пауза'],off:['off','Отключён']};
+  box.innerHTML=ks.map(k=>{const b=bd[k.state]||bd.ok;
+    return `<div class=box2><div class=rw><b style="font-family:var(--sans)">${esc(k.label||pl[k.pid]||k.pid)}</b><span class="bd ${b[0]}">${b[1]}${k.state==='cool'?' '+fmtLeft(k.cool_left):''}</span></div>
+    <div class=km>${esc(pl[k.pid]||k.pid)} · ${escA(k.key)} · ${k.scope==='personal'?'🔒 личный':'🌐 общий'}${k.model?' · '+esc(k.model):''}</div>
+    <div class=km>запросов ${nf(k.ok)} · ошибок ${nf(k.fail)} · токенов ${nf(k.tokens)}</div>
+    ${k.last_err&&k.state!=='ok'?`<div class=ke>${esc(k.last_err)}</div>`:''}
+    <div class="two kb"><button class="ghost sm" data-ktest="${k.id}">Проверить</button><button class="ghost sm" data-ktog="${k.id}" data-on="${k.state==='off'?1:0}">${k.state==='off'?'Включить':'Выключить'}</button><button class="ghost sm" data-kedit="${k.id}">✏️</button><button class="ghost sm danger" data-kdel="${k.id}">🗑</button></div>
+    ${EK===k.id?`<div style="margin-top:8px"><input class=sq id=kel maxlength=40 placeholder="Название" value="${escA(k.label)}" style="margin-bottom:8px"><input class=sq id=kem maxlength=80 placeholder="Модель (пусто — любая)" value="${escA(k.model)}" style="margin-bottom:8px"><button class="ghost g2" style="width:100%" data-ksave="${k.id}">Сохранить</button></div>`:''}</div>`}).join('')
+    +'<button class=ghost style="width:100%" data-kreset>⏱ Снять все паузы</button>'}
+async function kact(b,okmsg){
+  let r;try{r=await api('adminact',b)}catch(_){toast('Нет связи с ботом');return null}
+  toast(r.ok?(r.msg||okmsg||'Готово'):r.error||'Не удалось');
+  if(r.ok&&r.keys){AD.keys=r.keys;if(ASUB==='keys')drawKList()}return r}
+$('#st').addEventListener('input',e=>{const f=e.target.dataset&&e.target.dataset.kf;if(f)KF[f]=e.target.value});
+$('#st').addEventListener('change',e=>{const f=e.target.dataset&&e.target.dataset.kf;if(f)KF[f]=e.target.value});
+$('#st').addEventListener('click',async e=>{
+  const g=k=>e.target.closest('['+k+']');
+  const as=g('data-as');if(as){hap();ASUB=as.dataset.as;EK=null;document.querySelectorAll('[data-as]').forEach(b=>b.classList.toggle('on',b===as));return drawASec()}
+  const sc=g('data-ksc');if(sc){hap();KF.scope=sc.dataset.ksc;document.querySelectorAll('[data-ksc]').forEach(b=>b.classList.toggle('on',b===sc));return}
+  const ad=g('data-kadd');if(ad){hap();const key=($('#kkey')||{}).value.trim();if(!key)return toast('Вставь API-ключ');
+    ad.disabled=true;ad.textContent='Проверяю…';
+    const r=await kact({act:'key_add',pid:KF.pid,key,scope:KF.scope,label:KF.label,model:KF.model,test:true});
+    ad.disabled=false;ad.textContent='Проверить и добавить';if(r&&r.ok){$('#kkey').value='';KF.label='';KF.model='';document.querySelectorAll('[data-kf=label],[data-kf=model]').forEach(i=>i.value='')}return}
+  const kt=g('data-ktest');if(kt){hap();kt.disabled=true;kt.textContent='…';await kact({act:'key_test',id:kt.dataset.ktest});return drawKList()}
+  const tg2=g('data-ktog');if(tg2){hap();return void kact({act:'key_toggle',id:tg2.dataset.ktog,enabled:tg2.dataset.on==='1'})}
+  const ke=g('data-kedit');if(ke){hap();EK=EK===ke.dataset.kedit?null:ke.dataset.kedit;return drawKList()}
+  const ks2=g('data-ksave');if(ks2){hap();const r=await kact({act:'key_edit',id:ks2.dataset.ksave,label:$('#kel').value,model:$('#kem').value});if(r&&r.ok){EK=null;drawKList()}return}
+  const kd=g('data-kdel');if(kd){hap();return ask('Удалить этот ключ? Его нельзя будет вернуть.',()=>kact({act:'key_del',id:kd.dataset.kdel}))}
+  if(g('data-kreset')){hap();return void kact({act:'key_reset'})}
+});
+
 /* демо-ответы для вкладок 5–6 вне Telegram */
+let DJ=null,DBL=[];const DBN={a:'Всем',c:'Подключившим бота',h:'Писавшим боту',p:'С Premium',f:'Без Premium'},DBC={a:1240,c:310,h:980,p:42,f:1198};
+const demoBc=()=>({counts:DBC,names:DBN,job:DJ,log:DBL.slice().reverse(),max:4000});
+function demoBcAct(a,b){
+  if(a==='bc_status'&&DJ&&!DJ.done){DJ.ok+=Math.round(DJ.total*.22);DJ.blocked+=2;if(DJ.ok+DJ.blocked>=DJ.total){DJ.ok=DJ.total-DJ.blocked;DJ.done=true;DBL.push({...DJ})}}
+  if(a==='bc_start'){DJ={id:1,aud:b.aud,aud_name:DBN[b.aud],total:DBC[b.aud],ok:0,fail:0,blocked:0,done:false,cancelled:false,started:Math.floor(Date.now()/1e3),text:b.text.slice(0,160)}}
+  if(a==='bc_cancel'&&DJ){DJ.cancelled=true;DJ.done=true;DBL.push({...DJ})}
+  return{ok:true,msg:a==='bc_test'?'Тест отправлен тебе в личку':a==='bc_start'?'Рассылка запущена':'',bc:demoBc()}}
+let DK=[{id:'d1',pid:'gemini',scope:'global',label:'Основной',model:'',key:'AIza…x7Qp',state:'ok',cool_left:0,last_err:'',ok:128,fail:3,tokens:412000,added:0},{id:'d2',pid:'gemini',scope:'global',label:'Запасной',model:'',key:'AIza…9fKd',state:'cool',cool_left:2400,last_err:'429: You exceeded your current quota',ok:60,fail:9,tokens:233000,added:0},{id:'d3',pid:'main',scope:'personal',label:'Мой Groq',model:'',key:'gsk_…aB3z',state:'ok',cool_left:0,last_err:'',ok:14,fail:0,tokens:9000,added:0}];
 function demoX(p,b){
   if(p==='settings')return{ok:true,connected:true,full:true,afk:{on:false,mode:'text',text:'',since:''},bridge_me:'русский',bridge:[{chat:'1',name:'Anna',lang:'английский'}],persona:'',persona_max:500,
     personas:[{k:'teacher',t:'🎓 Учитель',v:'a'},{k:'short',t:'⚡ Кратко',v:'b'},{k:'coder',t:'👨‍💻 Senior-разработчик',v:'c'},{k:'friend',t:'🤝 Друг',v:'d'}]};
@@ -500,7 +621,16 @@ function demoX(p,b){
   if(p==='env/read')return{ok:true,c:'print("демо")\n',s:14};
   if(p.startsWith('env/'))return{ok:true};
   if(p==='run')return{ok:true,out:'Привет из песочницы\n',err:'',code:0,ms:42,sandbox:true};
-  if(p==='admin')return{ok:true,main:true,perms:['users','mutes','spam','ai','stats'],stats:{users:1240,connected:310,chat:980,restricted:4,tokens:1850000,afk:12,muted:7,spam:0,uptime:'3д 4ч 12м',mode:'webhook'}};
+  if(p==='admin')return{ok:true,main:true,perms:['users','mutes','spam','ai','stats','bc'],bc:demoBc(),keys:DK,providers:[{pid:'gemini',label:'✨ Google Gemini',model:'gemini-flash-lite-latest',env:false},{pid:'main',label:'⚡ Groq',model:'openai/gpt-oss-120b',env:true},{pid:'openrouter',label:'🌐 OpenRouter',model:'openrouter/free',env:false}],stats:{users:1240,connected:310,chat:980,restricted:4,tokens:1850000,afk:12,muted:7,spam:0,uptime:'3д 4ч 12м',mode:'webhook'}};
+  if(p==='adminact'&&String(b.act).startsWith('bc_'))return demoBcAct(b.act,b);
+  if(p==='adminact'&&String(b.act).startsWith('key_')){
+    if(b.act==='key_add')DK.push({id:'d'+DK.length+Date.now()%1000,pid:b.pid,scope:b.scope,label:b.label||'',model:b.model||'',key:(b.key||'').slice(0,4)+'…'+(b.key||'').slice(-4),state:'ok',cool_left:0,last_err:'',ok:0,fail:0,tokens:0,added:0});
+    const k=DK.find(x=>x.id===b.id);
+    if(b.act==='key_del')DK=DK.filter(x=>x.id!==b.id);
+    if(k&&b.act==='key_toggle')k.state=b.enabled?'ok':'off';
+    if(k&&b.act==='key_edit'){k.label=b.label;k.model=b.model}
+    if(b.act==='key_reset')DK.forEach(x=>{if(x.state==='cool')x.state='ok'});
+    return{ok:true,msg:b.act==='key_test'?'Проверка: работает ✅':'Готово',keys:DK}}
   if(p==='adminact')return{ok:true,msg:'Готово',user:{id:+(b.uid||1),name:'Демо',plan:'free',until:'',connected:true,chat:true,restricted:false}};
   return null}
 
