@@ -3,16 +3,19 @@
 Подключение в mute_bot.py, внутри run_webhook(), после app = web.Application():
 
     import ccapp
-    ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS)
+    ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS,
+                cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel, cc_settings, cc_setsettings, cc_admin, cc_adminact)
 
 HTML-файл claude_code_app.html должен лежать рядом с ботом. Нужен webhook-режим (HTTPS-адрес).
 Открыть приложение: команда /cc в чате с ботом.
 """
 import hashlib
 import hmac
+import io
 import json
 import os
 import time
+import zipfile
 from urllib.parse import parse_qsl
 
 from aiohttp import web
@@ -21,7 +24,7 @@ from aiogram.types import (BufferedInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 
 HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_code_app.html")
-MAX_MSGS, MAX_LEN, AUTH_TTL = 24, 12000, 86400
+MAX_MSGS, MAX_LEN, AUTH_TTL = 24, 40000, 86400
 
 SYSTEM = (
     "Ты Claude Code — опытный программист-агент в Telegram-мини-приложении. Отвечай на языке пользователя, "
@@ -49,7 +52,8 @@ def _user(init_data: str, token: str) -> dict | None:
         return None
 
 
-def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, providers) -> None:
+def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, providers, profile_fn=None, invoice_fn=None, trial_fn=None,
+          models_fn=None, setmodel_fn=None, settings_fn=None, setset_fn=None, admin_fn=None, adminact_fn=None) -> None:
     async def page(_: web.Request) -> web.Response:
         return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-cache"})
 
@@ -63,7 +67,8 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
             return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
         pick = user_ai_pick(uid)
         model = pick[1] if pick else "авто"
-        return web.json_response({"ok": True, "premium": bool(has_full_ai(uid)), "model": model})
+        return web.json_response({"ok": True, "premium": bool(has_full_ai(uid)), "model": model,
+                                  "admin": bool(admin_fn and admin_fn(uid, True) is not None)})
 
     async def chat(req: web.Request) -> web.Response:
         uid = await auth(req)
@@ -100,6 +105,135 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
             return web.json_response({"ok": False, "error": f"Не отправилось: {e}"[:200]})
         return web.json_response({"ok": True})
 
+    async def profile(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or profile_fn is None:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        d = await profile_fn(uid)
+        d["ok"] = True
+        return web.json_response(d)
+
+    async def invoice(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or invoice_fn is None:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        try:
+            days = int((await req.json()).get("days"))
+            url = await invoice_fn(uid, days)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"Счёт не создан: {e}"[:200]})
+        return web.json_response({"ok": bool(url), "url": url, "error": "" if url else "Тариф не найден"})
+
+    async def trial(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or trial_fn is None:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        err = await trial_fn(uid)
+        return web.json_response({"ok": not err, "error": err or ""})
+
+    async def models(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or models_fn is None or not has_full_ai(uid):
+            return web.json_response({"ok": False, "error": "Нужен Premium"}, status=403)
+        d = models_fn(uid)
+        d["ok"] = True
+        return web.json_response(d)
+
+    async def setmodel(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or setmodel_fn is None:
+            return web.json_response({"ok": False, "error": "Нет доступа"}, status=403)
+        err = setmodel_fn(uid, str((await req.json()).get("id", "")))
+        return web.json_response({"ok": not err, "error": err or ""})
+
+    def _zip_name(raw: str, seen: set) -> str:
+        parts = [p for p in raw.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+        name = "/".join(parts)[:120] or "file.txt"
+        base, dot, ext = name.rpartition(".")
+        i, cand = 2, name
+        while cand in seen:
+            cand = f"{base}_{i}.{ext}" if dot and base else f"{name}_{i}"
+            i += 1
+        seen.add(cand)
+        return cand
+
+    async def zipfiles(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or not has_full_ai(uid):
+            return web.json_response({"ok": False, "error": "Нет доступа"}, status=403)
+        try:
+            items = (await req.json()).get("files", [])
+        except Exception:
+            items = []
+        buf, seen, total = io.BytesIO(), set(), 0
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for it in items[:40] if isinstance(items, list) else []:
+                code = str(it.get("code") or "") if isinstance(it, dict) else ""
+                if not code.strip():
+                    continue
+                total += len(code)
+                if total > 1_500_000:
+                    break
+                z.writestr(_zip_name(str(it.get("name") or "file.txt"), seen), code)
+        if not seen:
+            return web.json_response({"ok": False, "error": "Нет файлов для архива"})
+        try:
+            await bot.send_document(uid, BufferedInputFile(buf.getvalue(), filename="claude-code-files.zip"),
+                                    caption=f"📦 Файлов в архиве: {len(seen)}")
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"Не отправилось: {e}"[:200]})
+        return web.json_response({"ok": True})
+
+    async def settings(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or settings_fn is None:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        d = settings_fn(uid)
+        d["ok"] = True
+        return web.json_response(d)
+
+    async def setsettings(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or setset_fn is None:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        err = setset_fn(uid, body if isinstance(body, dict) else {})
+        return web.json_response({"ok": not err, "error": err or ""})
+
+    async def admin(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        d = admin_fn(uid) if uid and admin_fn else None
+        if d is None:
+            return web.json_response({"ok": False, "error": "Нет доступа"}, status=403)
+        d["ok"] = True
+        return web.json_response(d)
+
+    async def adminact(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid or adminact_fn is None:
+            return web.json_response({"ok": False, "error": "Нет доступа"}, status=403)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        try:
+            return web.json_response(await adminact_fn(uid, body if isinstance(body, dict) else {}))
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"Ошибка: {e}"[:200]})
+
+    app.router.add_post("/api/cc/zip", zipfiles)
+    app.router.add_post("/api/cc/settings", settings)
+    app.router.add_post("/api/cc/setsettings", setsettings)
+    app.router.add_post("/api/cc/admin", admin)
+    app.router.add_post("/api/cc/adminact", adminact)
+    app.router.add_post("/api/cc/models", models)
+    app.router.add_post("/api/cc/setmodel", setmodel)
+    app.router.add_post("/api/cc/invoice", invoice)
+    app.router.add_post("/api/cc/trial", trial)
+    app.router.add_post("/api/cc/profile", profile)
     app.router.add_get("/cc", page)
     app.router.add_post("/api/cc/init", init)
     app.router.add_post("/api/cc/chat", chat)

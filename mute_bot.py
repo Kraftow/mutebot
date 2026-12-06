@@ -7556,6 +7556,220 @@ async def on_private_photo(m: Message) -> None:
         await status.edit_text(f"⚠️ Не удалось отредактировать фото: {e}"[:300])
 
 
+async def cc_profile(uid: int) -> dict:
+    """Данные для вкладки «Профиль» в мини-приложении."""
+    row = ai_usage.get(day_key(), {}).get(str(uid), {})
+    until, admin, full = premium_until(uid), is_panel_admin(uid), has_full_ai(uid)
+    refs_ = prem().setdefault("refs", {})
+    me = (await bot.me()).username
+    out = {"plan": "admin" if admin else ("premium" if until > time.time() else "free"),
+           "until": fmt_ts(until) if until > time.time() else "",
+           "days_left": int(max(0, until - time.time()) // 86400),
+           "req": row.get("req", 0), "tokens": row.get("tokens", 0), "tokens30": user_usage(uid)[0],
+           "free_limit": 0 if full else FREE_DAILY_REQUESTS, "opus": None, "cap": PREMIUM_OPUS_CAP,
+           "ref_days": REF_DAYS, "invited": sum(1 for v in refs_.values() if v == uid),
+           "ref_link": f"https://t.me/{me}?start=ref{uid}" if REF_DAYS > 0 else "",
+           "plans": [{"days": d, "stars": s} for d, s in PREMIUM_PLANS],
+           "trial": PREMIUM_TRIAL_DAYS if (not full and uid not in prem()["trial_used"]) else 0}
+    if full and not admin:
+        out["opus"] = opus_state()["by_user"].get(str(uid), {}).get("tokens", 0)
+    return out
+
+
+def cc_models(uid: int) -> dict:
+    pick = user_ai_pick(uid)
+    return {"models": [{"id": f"{p}|{mo}", "label": lb} for p, mo, lb in premium_models()],
+            "cur": f"{pick[0]}|{pick[1]}" if pick else ""}
+
+
+def cc_setmodel(uid: int, mid: str) -> str | None:
+    if not has_full_ai(uid):
+        return "Нужен Premium"
+    if not mid:
+        set_user_ai(uid, None, None)
+        return None
+    for p, mo, _ in premium_models():
+        if f"{p}|{mo}" == mid:
+            set_user_ai(uid, p, mo)
+            return None
+    return "Модель недоступна"
+
+
+async def cc_invoice(uid: int, days: int) -> str | None:
+    """Ссылка на оплату Premium в Stars для мини-приложения (обрабатывается тем же on_paid)."""
+    stars = dict(PREMIUM_PLANS).get(days)
+    if not stars:
+        return None
+    return await bot.create_invoice_link(
+        title=f"Premium · {days} дн.",
+        description="Все провайдеры и модели ИИ, личный выбор модели, Claude Opus.",
+        payload=f"prem:{days}", currency="XTR",
+        prices=[LabeledPrice(label=f"Premium {days} дн.", amount=stars)])
+
+
+async def cc_trial(uid: int) -> str | None:
+    """Включает пробный период. Возвращает текст ошибки или None."""
+    if PREMIUM_TRIAL_DAYS <= 0 or uid in prem()["trial_used"] or is_premium(uid):
+        return "Пробный период недоступен"
+    prem()["trial_used"].append(uid)
+    until = add_premium_days(uid, PREMIUM_TRIAL_DAYS, "trial")
+    await _dm(uid, grant_text(PREMIUM_TRIAL_DAYS, until))
+    return None
+
+
+# ---------- Мини-приложение: настройки (АФК, мост, характер ИИ) и мини-админка ----------
+def _cc_conns(uid: int) -> list[str]:
+    return [c for c, o in owners.items() if o == uid]
+
+
+def cc_settings(uid: int) -> dict:
+    """Данные для вкладки «Настройки»."""
+    conns = _cc_conns(uid)
+    cfg = next((afk[c] for c in conns if c in afk), None)
+    chats = []
+    for c in conns:
+        for cid, lang in premium.get("bridge", {}).get(c, {}).items():
+            name = users_info.get(cid, {}).get("name") or f"Чат {cid}"
+            chats.append({"chat": cid, "name": name, "lang": lang})
+    return {"connected": bool(conns), "full": bool(has_full_ai(uid)),
+            "afk": {"on": bool(cfg), "mode": cfg["mode"] if cfg else "text",
+                    "text": cfg.get("text", "") if cfg else "",
+                    "since": fmt_ts(cfg.get("since")) if cfg else ""},
+            "bridge_me": bridge_me(uid), "bridge": chats,
+            "persona": get_persona(uid), "persona_max": PERSONA_MAX,
+            "personas": [{"k": k, "t": t, "v": v} for k, (t, v) in PERSONAS.items()]}
+
+
+def cc_setsettings(uid: int, b: dict) -> str | None:
+    """Меняет настройку. Возвращает текст ошибки или None."""
+    kind = str(b.get("kind", ""))
+    if kind == "afk":
+        conns = _cc_conns(uid)
+        if not conns:
+            return "Сначала подключи бота: Настройки Telegram → Автоматизация чатов"
+        mode = str(b.get("mode", "off"))
+        text = str(b.get("text", "")).strip()[:300]
+        if mode not in ("off", "text", "ai"):
+            return "Неизвестный режим"
+        for c in conns:
+            if mode == "off":
+                afk.pop(c, None)
+            else:
+                afk[c] = {"mode": mode, "text": text or (AFK_DEFAULT_TEXT if mode == "text" else ""),
+                          "since": time.time()}
+            afk_reset(c)
+        _write_json(AFK_FILE, afk)
+        return None
+    if not has_full_ai(uid):
+        return "Нужен Premium"
+    if kind == "bridge_me":
+        lang = str(b.get("lang", "")).strip()[:30]
+        if len(lang) < 2 or not _has_letters(lang):
+            return "Не понял язык. Пример: русский"
+        premium.setdefault("bridge_me", {})[str(uid)] = lang
+        _save_premium()
+        return None
+    if kind == "bridge_off":
+        cid = str(b.get("chat", ""))
+        for c in _cc_conns(uid):
+            premium.get("bridge", {}).get(c, {}).pop(cid, None)
+        _save_premium()
+        return None
+    if kind == "persona":
+        per = prem().setdefault("persona", {})
+        key, text = str(b.get("key", "")), str(b.get("text", "")).strip()
+        if key == "off" or (not key and not text):
+            per.pop(str(uid), None)
+        elif key in PERSONAS:
+            per[str(uid)] = PERSONAS[key][1]
+        else:
+            per[str(uid)] = text[:PERSONA_MAX]
+        _save_premium()
+        return None
+    return "Неизвестная настройка"
+
+
+def _cc_user(t: int) -> dict:
+    until = premium_until(t)
+    return {"id": t, "name": user_name(t) if str(t) in users_info else "Неизвестен",
+            "plan": "admin" if is_panel_admin(t) else ("premium" if until > time.time() else "free"),
+            "until": fmt_ts(until) if until > time.time() else "",
+            "connected": t in known_users["owners"] or t in known_users["conn"],
+            "chat": t in known_users["chat"], "restricted": bool(restrictions.get(str(t)))}
+
+
+def cc_admin(uid: int, brief: bool = False) -> dict | None:
+    """Мини-админка: None, если не админ. Права — те же, что в админ-панели бота."""
+    if not is_panel_admin(uid):
+        return None
+    perms = list(PERMS) if is_main(uid) else list(sub_admins.get(str(uid), []))
+    out = {"main": is_main(uid), "perms": perms}
+    if brief or not has_perm(uid, "stats"):
+        return out
+    users = [u for u in all_user_ids() if u not in ADMIN_IDS]
+    out["stats"] = {
+        "users": len(users),
+        "connected": len((known_users["owners"] | known_users["conn"]) - ADMIN_IDS),
+        "chat": len(known_users["chat"]),
+        "restricted": sum(1 for k, v in restrictions.items() if k != "global" and v),
+        "tokens": today_tokens(), "afk": len(afk),
+        "muted": sum(len(v) for v in muted.values()), "spam": len(spam_tasks),
+        "uptime": fmt_uptime(time.time() - START_TIME),
+        "mode": "webhook" if WEBHOOK_BASE else "polling"}
+    return out
+
+
+async def cc_adminact(uid: int, b: dict) -> dict:
+    if not is_panel_admin(uid):
+        return {"ok": False, "error": "Нет доступа"}
+    act = str(b.get("act", ""))
+    no = {"ok": False, "error": "Нет прав на это действие"}
+    if act == "mutes_clear":
+        if not has_perm(uid, "mutes"):
+            return no
+        n = sum(len(v) for v in muted.values())
+        for c in muted:
+            muted[c] = []
+        save_db()
+        return {"ok": True, "msg": f"Снято мутов: {n}"}
+    if act == "spam_stop":
+        if not has_perm(uid, "spam"):
+            return no
+        n = len(spam_tasks)
+        for k in list(spam_tasks):
+            task = spam_tasks.pop(k, None)
+            if task:
+                task.cancel()
+        return {"ok": True, "msg": f"Остановлено спам-задач: {n}"}
+    if act == "aireset":
+        if not has_perm(uid, "ai"):
+            return no
+        n = len(chat_history)
+        chat_history.clear()
+        code_history.clear()
+        history.clear()
+        return {"ok": True, "msg": f"Сброшено ИИ-диалогов: {n}"}
+    if act in ("find", "grant", "revoke"):
+        if (act == "find" and not has_perm(uid, "users")) or (act != "find" and not is_main(uid)):
+            return no
+        try:
+            t = int(str(b.get("uid", "")).strip())
+        except ValueError:
+            return {"ok": False, "error": "Нужен числовой Telegram ID"}
+        msg = ""
+        if act == "grant":
+            days = int(b.get("days") or 0)
+            if not 1 <= days <= 365:
+                return {"ok": False, "error": "Срок от 1 до 365 дней"}
+            until = add_premium_days(t, days, "admin")
+            await _dm(t, grant_text(days, until))
+            msg = f"Выдано {days} дн. Premium"
+        elif act == "revoke":
+            msg = "Premium отозван" if revoke_premium(t) else "У него не было Premium"
+        return {"ok": True, "msg": msg, "user": _cc_user(t)}
+    return {"ok": False, "error": "Неизвестное действие"}
+
+
 # ---------- Запуск ----------
 # Если задан WEBHOOK_URL (или бот запущен на Render, где RENDER_EXTERNAL_URL
 # задаётся автоматически) — работаем через вебхук. Иначе — обычный polling.
@@ -7584,7 +7798,8 @@ def run_webhook() -> None:
     app = web.Application()
     app.router.add_get("/", health)
     import ccapp
-    ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS)
+    ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS, cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel,
+                 cc_settings, cc_setsettings, cc_admin, cc_adminact)
     SimpleRequestHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET
     ).register(app, path=WEBHOOK_PATH)

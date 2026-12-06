@@ -12,7 +12,7 @@ body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--ln)}
 .logo{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--gold),#d9822b);display:grid;place-items:center;color:#2a1a00;font:700 15px var(--mono)}
-header h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
+header h1{white-space:nowrap;font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
 .chip{font:12px var(--mono);color:var(--mu);border:1px solid var(--ln);border-radius:20px;padding:3px 9px;max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sp{flex:1}.ib{width:34px;height:34px;border-radius:10px;border:1px solid var(--ln);display:grid;place-items:center;font-size:15px}
 .ib:active{background:var(--bg2)}
@@ -88,33 +88,65 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .sn svg{width:22px;height:22px;color:#fff}.st small{display:block;color:var(--mu);margin-top:2px}
 .note{color:var(--mu);font-size:13px;margin:10px 2px}
 .big{display:block;width:100%;margin-top:6px}
+#me{overflow-y:auto;padding:16px 14px 30px;display:none}#me.v{display:block!important}
+.pc{position:relative;overflow:hidden;border-radius:20px;padding:18px;margin-bottom:12px;color:#fff}
+.pc .bg{position:absolute;right:-10px;bottom:-16px;width:120px;height:120px;opacity:.2;stroke-width:1.4}
+.pc small{opacity:.8}.pc h2{margin:2px 0;font-size:24px}.pc p{margin:0;opacity:.9}
+.box2{border:1px solid var(--ln);border-radius:14px;background:var(--bg2);padding:12px 14px;margin-bottom:12px}
+.rw{display:flex;justify-content:space-between;padding:5px 0;font-size:14px}.rw span{color:var(--mu)}.rw b{font-family:var(--mono);font-weight:600}
+.br{height:6px;border-radius:4px;background:var(--ln);overflow:hidden;margin:2px 0 8px}.br i{display:block;height:100%;background:var(--gold);border-radius:4px}
+.sh{margin:16px 2px 8px;font-size:15px}
+.lk{font:12px var(--mono);color:var(--gold);word-break:break-all;padding:9px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--ln);margin-bottom:8px}
+.two{display:flex;gap:8px}.ghost{flex:1;padding:10px;border-radius:11px;border:1px solid var(--ln);font-weight:600}.g2{background:var(--gold);color:#2a1a00;border-color:var(--gold)}
+.st.buy{width:100%;text-align:left;align-items:center}.st.buy:active{border-color:var(--gold)}
+.pbtn{margin-left:auto;background:var(--gold);color:#2a1a00;font-weight:650;padding:8px 14px;border-radius:10px}
+.trial{display:block;width:100%;padding:13px;border-radius:14px;margin-bottom:8px;font-weight:650;background:linear-gradient(135deg,#2aa6c9,#16627a);color:#fff}
+.clip{width:34px;height:38px;font-size:18px;opacity:.75;flex:none}
+#att{display:flex;gap:6px;flex-wrap:wrap}#att:not(:empty){padding:0 2px 8px}
+.ac{font:12px var(--mono);border:1px solid var(--ln);border-radius:20px;padding:4px 10px;background:var(--bg2);color:var(--tx)}.ac b{padding-left:4px;color:var(--mu)}
+.fl{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}.chip,#bs,.sr{cursor:pointer}.sr span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:10px}
+.tab{font-size:12.5px;padding:8px 2px;white-space:nowrap}.tabs{gap:4px;padding:8px 10px}
+.hc{color:#6f6b88;font-style:italic}.hs{color:#86d9a8}.hn{color:#f2a37a}.hk{color:#b4a7ff}.hf{color:#7cc7ff}.ht{color:#ff8fa3}
+#st{overflow-y:auto;padding:16px 14px 30px;display:none}#st.v{display:block!important}
+.sq{width:100%;padding:11px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--bg2);color:var(--tx);font:15px var(--sans);outline:0;margin-bottom:12px}.sq:focus{border-color:var(--gold)}
+.ct{color:var(--vio);font-size:12px;margin-top:3px}
+.seg{display:flex;gap:6px;margin:8px 0}.seg button{flex:1;padding:9px 4px;border-radius:10px;border:1px solid var(--ln);font-weight:600;color:var(--mu)}.seg button.on{background:var(--gold);border-color:var(--gold);color:#2a1a00}
+.ta{display:block;width:100%;min-height:64px;resize:vertical;margin-top:8px;padding:10px 12px;border-radius:11px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);font:14px/1.45 var(--sans);outline:0}.ta:focus{border-color:var(--gold)}
+.pill{display:inline-block;margin:0 6px 6px 0;padding:7px 11px;border-radius:20px;border:1px solid var(--ln);background:var(--bg);font-size:13px}.pill.on{border-color:var(--gold);color:var(--gold)}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:8px}.stat div{border:1px solid var(--ln);border-radius:12px;background:var(--bg2);padding:10px 12px}.stat b{display:block;font:650 18px var(--mono)}.stat small{color:var(--mu);font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mu);margin-right:7px}.dot.on{background:var(--ok)}
+.xb{padding:2px 8px;border-radius:7px;border:1px solid var(--ln);color:var(--err);font-size:12px;font-weight:500;cursor:pointer}
+.danger{border-color:#ff7a8a55;color:var(--err)}
 </style></head><body>
-<header><div class="logo">&gt;_</div><h1>Claude Code</h1><span class="chip" id="model">…</span><span class="sp"></span>
+<header><div class="logo">&gt;_</div><h1 id="bs">Claude Code ▾</h1><span class="chip" id="model">…</span><span class="sp"></span>
 <button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
-<div class="tabs"><button class="tab on" data-t="guide">Команды</button><button class="tab" data-t="code">Claude Code</button></div>
+<div class="tabs"><button class="tab on" data-t="guide">Команды</button><button class="tab" data-t="code">Claude Code</button><button class="tab" data-t="me">Профиль</button><button class="tab" data-t="st">Настройки</button></div>
 <main><div id="code"><div id="feed"></div>
-<div id="bar"><div class="box"><textarea id="in" rows="1" placeholder="Опиши задачу или вставь код…"></textarea><button id="go">↑</button></div></div>
+<div id="bar"><div id="att"></div><div class="box"><button class="clip" id="cl" title="Прикрепить файл">📎</button><input type="file" id="fi" multiple hidden accept=".py,.js,.ts,.tsx,.jsx,.json,.html,.css,.java,.kt,.c,.cpp,.h,.cs,.go,.rs,.php,.rb,.sh,.sql,.md,.txt,.yml,.yaml,.toml,.xml,.ini,.csv"><textarea id="in" rows="1" placeholder="Опиши задачу или вставь код…"></textarea><button id="go">↑</button></div></div>
 <div id="lock"><div class="logo" style="width:54px;height:54px;font-size:26px;border-radius:16px">&gt;_</div><h2>Claude Code — для Premium</h2>
-<p>Пиши код, правь баги и получай готовые файлы прямо в чат. Оформи подписку командой /premium в чате с ботом.</p><button class="big" id="buy">К командам</button></div>
-</div><div id="guide"></div></main>
+<p>Пиши код, правь баги и получай готовые файлы прямо в чат. Оформи подписку во вкладке «Профиль».</p><button class="big" id="buy">Оформить Premium</button></div>
+</div><div id="guide"></div><div id="me"></div><div id="st"></div></main>
 <div id="drawer"><div id="sheet"></div></div>
 <div id="toast"></div>
 <script>
 const tg=window.Telegram&&Telegram.WebApp,$=s=>document.querySelector(s),DEMO=!tg||!tg.initData;
 if(tg){tg.ready();tg.expand();try{tg.setHeaderColor('#0d0c13');tg.setBackgroundColor('#0d0c13')}catch(e){}}
 const hap=()=>{try{tg.HapticFeedback.impactOccurred('light')}catch(e){}};
-let M=[],busy=false,CODES=[];
-try{M=JSON.parse(localStorage.getItem('cc1')||'[]')}catch(e){}
-const save=()=>{try{localStorage.setItem('cc1',JSON.stringify(M.slice(-40)))}catch(e){}};
+let SS=[],CUR=null,M=[],busy=false,CODES=[],ATT=[];
+try{SS=JSON.parse(localStorage.getItem('cc2')||'null')||[];if(!SS.length){const o=JSON.parse(localStorage.getItem('cc1')||'[]');if(o.length)SS=[{id:1,t:'Прошлая сессия',m:o,ts:Date.now()}]}}catch(e){}
+const newS=()=>{const s={id:Date.now(),t:'Новая сессия',m:[],ts:Date.now()};SS.unshift(s);CUR=s;M=s.m};
+if(SS.length){CUR=SS[0];M=CUR.m}else newS();
+const save=()=>{CUR.ts=Date.now();const u=CUR.m.find(x=>x.r==='u');if(u)CUR.t=u.t.slice(0,40);SS=SS.filter(s=>s.m.length||s===CUR).slice(0,12);
+  for(const strip of [0,1]){try{localStorage.setItem('cc2',JSON.stringify(SS.map(s=>({...s,m:s.m.slice(-40).map(x=>strip?{...x,x:undefined}:x)}))));return}catch(e){}}};
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),1600)}
 async function api(p,b){
   if(DEMO)return demo(p,b);
   const r=await fetch('/api/cc/'+p,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(b||{})});
   return r.json()}
-function demo(p,b){return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим'}:p==='send'?{ok:true}:
+function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
  {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
-function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+l:'')}
+function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+(EXT[l.toLowerCase()]||l):'')}
 function fmt(t){
   let out='',last=0,re=/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,m,n=0;
   const txt=s=>{s=esc(s).replace(/`([^`\n]+)`/g,'<code class=i>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
@@ -122,7 +154,7 @@ function fmt(t){
       if(b){if(!ul){h+='<ul>';ul=true}h+='<li>'+b[1]+'</li>'}else{if(ul){h+='</ul>';ul=false}if(x.trim())h+='<p>'+x+'</p>'}}
     return h+(ul?'</ul>':'')};
   while((m=re.exec(t))){out+=txt(t.slice(last,m.index));const code=m[2].replace(/\n$/,'');CODES.push(code);const id=CODES.length-1,name=fname(m[1],code,++n);
-    out+=`<div class=file><div class=fh><span class=fn>${esc(name)}</span><span class=lg>${m[1]||'txt'}</span><button data-c=${id} data-n="${esc(name)}" data-a=cp>Копировать</button><button data-c=${id} data-n="${esc(name)}" data-a=sd>В чат</button></div><pre>${esc(code)}</pre></div>`;
+    out+=`<div class=file><div class=fh><span class=fn>${esc(name)}</span><span class=lg>${m[1]||'txt'}</span><button data-c=${id} data-n="${esc(name)}" data-a=cp>Копировать</button><button data-c=${id} data-n="${esc(name)}" data-a=sd>В чат</button></div><pre>${hl(code,m[1],name)}</pre></div>`;
     last=re.lastIndex;if(m[0]==='')re.lastIndex++}
   return out+txt(t.slice(last))}
 function render(){
@@ -132,7 +164,7 @@ function render(){
   <button class=ex data-p="Найди и исправь баги в моём коде. Вот он:\n\n">Найти баги<small>вставь код следующим сообщением</small></button>
   <button class=ex data-p="Сделай рефакторинг: упрости и раздели на функции. Вот код:\n\n">Рефакторинг<small>чище и короче</small></button>
   <button class=ex data-p="Объясни, как работает этот код, по шагам:\n\n">Объяснить код<small>разбор по шагам</small></button></div>`;return}
-  f.innerHTML=M.map(m=>m.r==='u'?`<div class=u><div>${esc(m.t)}</div></div>`:m.e?`<div class=err>✕ ${esc(m.t)}</div>`:`<div class=a>${fmt(m.t)}</div>`).join('');
+  f.innerHTML=M.map(m=>m.r==='u'?`<div class=u><div>${esc(m.t)}${m.f&&m.f.length?'<div class=fl>'+m.f.map(n=>`<span class=ac>📎 ${esc(n)}</span>`).join('')+'</div>':''}</div></div>`:m.e?`<div class=err>✕ ${esc(m.t)}</div>`:`<div class=a>${fmt(m.t)}</div>`).join('');
   f.scrollTop=f.scrollHeight}
 function work(){
   const s=['Читаю задачу','Пишу код','Собираю файлы'],e=document.createElement('div');e.className='work';e.id='wk';let i=0,t0=Date.now();
@@ -140,10 +172,15 @@ function work(){
   draw();$('#feed').append(e);$('#feed').scrollTop=1e9;
   const iv=setInterval(()=>{if(Date.now()-t0>(i+1)*5000&&i<2)i++;draw()},500);return()=>{clearInterval(iv);e.remove()}}
 async function send(t){
-  t=(t||$('#in').value).trim();if(!t||busy)return;
-  if(t==='/clear'){M=[];save();render();$('#in').value='';return}
-  busy=true;$('#go').disabled=true;$('#in').value='';fit();hap();M.push({r:'u',t});save();render();const stop=work();
-  try{const d=await api('chat',{messages:M.filter(x=>!x.e).map(x=>({role:x.r==='u'?'user':'assistant',content:x.t}))});
+  t=(t||$('#in').value).trim();if((!t&&!ATT.length)||busy)return;
+  if(t==='/clear'){M.length=0;save();render();$('#in').value='';return}
+  busy=true;$('#go').disabled=true;$('#in').value='';fit();hap();const x=ATT.map(a=>`
+
+Файл ${a.n}:
+\`\`\`
+${a.c.slice(0,30000)}
+\`\`\``).join('');M.push({r:'u',t:t||'Посмотри файл',f:ATT.map(a=>a.n),x});ATT=[];att();save();render();const stop=work();
+  try{const d=await api('chat',{messages:M.filter(x=>!x.e).map(x=>({role:x.r==='u'?'user':'assistant',content:x.t+(x.x||'')}))});
     M.push(d.ok?{r:'a',t:d.answer}:{r:'a',e:1,t:d.error||'Не удалось получить ответ'})}
   catch(e){M.push({r:'a',e:1,t:'Нет связи с ботом. Проверь интернет и попробуй снова.'})}
   stop();busy=false;$('#go').disabled=false;save();render();hap()}
@@ -155,12 +192,28 @@ $('#feed').addEventListener('click',async e=>{
   const b=e.target.closest('button[data-a]');if(!b)return;const code=CODES[b.dataset.c];hap();
   if(b.dataset.a==='cp'){try{await navigator.clipboard.writeText(code)}catch(_){const t=document.createElement('textarea');t.value=code;document.body.append(t);t.select();document.execCommand('copy');t.remove()}toast('Скопировано')}
   else{const d=await api('send',{name:b.dataset.n,code});toast(d.ok?'Файл отправлен в чат с ботом':d.error||'Не удалось отправить')}});
-$('#bn').onclick=()=>{if(M.length&&!confirm('Начать новую сессию? История очистится.'))return;M=[];save();render()};
+$('#bn').onclick=()=>{if(!M.length)return toast('Эта сессия уже пустая');newS();save();render();toast('Новая сессия')};
+$('#cl').onclick=()=>$('#fi').click();
+$('#fi').onchange=async e=>{for(const f of [...e.target.files].slice(0,4-ATT.length)){if(f.size>150000){toast(f.name+' больше 150 КБ');continue}
+  try{const c=await f.text();if(c.includes('\u0000'))toast(f.name+' не текстовый файл');else ATT.push({n:f.name,c})}catch(_){toast('Не удалось прочитать '+f.name)}}e.target.value='';att()};
+function att(){$('#att').innerHTML=ATT.map((a,i)=>`<span class=ac>📎 ${esc(a.n)} <b data-r=${i}>✕</b></span>`).join('')}
+$('#att').onclick=e=>{const r=e.target.closest('[data-r]');if(r){ATT.splice(+r.dataset.r,1);att()}};
+function sess(){$('#sheet').innerHTML='<h3>Сессии</h3><button class=big data-ns>＋ Новая сессия</button>'+SS.map(s=>`<div class="fi sr" data-s="${s.id}"><span>${s===CUR?'● ':''}${esc(s.t)}</span><span>${s.m.length} сообщ. <b data-x="${s.id}" style="padding:0 4px">✕</b></span></div>`).join('');$('#drawer').classList.add('on')}
+async function models(){$('#sheet').innerHTML='<h3>Модель ИИ</h3><p class=note>Загружаю…</p>';$('#drawer').classList.add('on');let d;try{d=await api('models')}catch(e){d={ok:false}}
+  if(!d.ok){$('#sheet').innerHTML='<h3>Модель ИИ</h3><p class=note>Выбор модели доступен с Premium.</p>';return}
+  $('#sheet').innerHTML='<h3>Модель ИИ</h3>'+[{id:'',label:'Авто (как у бота)'},...(d.models||[])].map(x=>`<div class="fi sr" data-m="${esc(x.id)}" data-l="${esc(x.label)}"><span>${x.id===d.cur?'✓ ':''}${esc(x.label)}</span></div>`).join('')}
+$('#sheet').addEventListener('click',async e=>{
+  const mo=e.target.closest('[data-m]'),x=e.target.closest('[data-x]'),s=e.target.closest('[data-s]'),ns=e.target.closest('[data-ns]');
+  if(mo){const r=await api('setmodel',{id:mo.dataset.m});if(r.ok){$('#model').textContent=mo.dataset.m?mo.dataset.l:'авто';$('#drawer').classList.remove('on');toast('Модель выбрана')}else toast(r.error||'Не удалось');return}
+  if(ns){newS();save();render();$('#drawer').classList.remove('on');return}
+  if(x){const i=SS.findIndex(q=>q.id==x.dataset.x);if(SS[i]===CUR){SS.splice(i,1);SS.length?(CUR=SS[0],M=CUR.m):newS()}else SS.splice(i,1);save();render();sess();return}
+  if(s){CUR=SS.find(q=>q.id==s.dataset.s);M=CUR.m;render();$('#drawer').classList.remove('on')}});
+$('#bs').onclick=sess;$('#model').onclick=models;
 $('#bf').onclick=()=>{const fl=[];M.forEach((m,mi)=>{if(m.r==='a'&&!m.e){let n=0;m.t.replace(/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,(_,l,c)=>{fl.push([fname(l,c.replace(/\n$/,''),++n),l||'txt',c.split('\n').length])})}});
   $('#sheet').innerHTML='<h3>Файлы сессии</h3>'+(fl.length?fl.map(f=>`<div class=fi><span>${esc(f[0])}</span><span>${f[1]} · ${f[2]} стр.</span></div>`).join(''):'<p style="color:var(--mu)">Пока пусто — файлы появятся после первого ответа.</p>');
   $('#drawer').classList.add('on')};
 $('#drawer').onclick=e=>{if(e.target.id==='drawer')e.target.classList.remove('on')};
-$('#buy').onclick=()=>show('guide');
+$('#buy').onclick=()=>show('me');
 
 const IC={plug:'<path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/>',spark:'<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',code:'<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>',brush:'<path d="M4 20c3 0 5-1 5-3.5A2.5 2.5 0 0 0 6.5 14C4.5 14 4 16 4 20zM9 14l9-9a2.1 2.1 0 0 1 3 3l-9 9"/>',mute:'<path d="M4 10v4h4l5 4V6L8 10zM17 9l5 6M22 9l-5 6"/>',dice:'<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 9h.01M15 9h.01M9 15h.01M15 15h.01M12 12h.01"/>',search:'<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',list:'<path d="M5 7h14M5 12h14M5 17h9"/>',gem:'<path d="M6 4h12l4 6-10 11L2 10zM2 10h20M9 4l3 6 3-6M12 21l-3-11M12 21l3-11"/>',user:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',bot:'<rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',shield:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>'};
 const sv=(k,c)=>`<svg class="${c||''}" viewBox="0 0 24 24">${IC[k]}</svg>`;
@@ -182,10 +235,10 @@ function guide(){
    +(c.steps?c.steps.map((s,i)=>`<div class=st><div class=sn>${sv(s[0])}</div><div><b>${i+1}. ${s[1]}</b><small>${s[2]}</small></div></div>`).join('')+'<p class=note>Нужен Telegram Premium: подключение ботов — функция Telegram Business. Команды с точкой пиши сам в личных чатах — собеседник их не увидит.</p>':'')
    +(c.cmds||[]).map(x=>`<button class=cmd data-k="${esc(x[0])}"><code>${esc(x[0])}</code><span>${x[1]}</span></button>`).join('')
    +(c.cmds?'<p class=note>Нажми на команду, чтобы скопировать.</p>':'')+(c.id==='code'?'<button class="big promo" data-go><b>Открыть Claude Code</b><small>Пиши задачу — получай готовые файлы</small></button>':'');return}
-  g.innerHTML=`<div class=gh><h2>Всё, что умеет бот</h2><p>Выбери раздел: покажу команды и как ими пользоваться.</p></div>
+  g.innerHTML=`<input class=sq id=q placeholder="Поиск по командам…" autocomplete=off><div id=gres></div><div id=gmain><div class=gh><h2>Всё, что умеет бот</h2><p>Выбери раздел: покажу команды и как ими пользоваться.</p></div>
   <button class=promo data-go><b>Claude Code</b><small>Код, баги и готовые файлы прямо в Telegram · Premium</small></button>
-  <div class=grid>${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div>`}
-function show(v){['code','guide'].forEach(k=>$('#'+k).classList.toggle('v',k===v));
+  <div class=grid>${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`}
+function show(v){['code','guide','me','st'].forEach(k=>$('#'+k).classList.toggle('v',k===v));if(v==='me')me();if(v==='st'){SSUB='main';UU=null;st()}
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.t===v));
   $('#bf').style.visibility=$('#bn').style.visibility=v==='code'?'visible':'hidden';if(v==='code')$('#feed').scrollTop=1e9}
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{hap();show(t.dataset.t)});
@@ -196,5 +249,193 @@ $('#guide').addEventListener('click',async e=>{
   if(c){CAT=c.dataset.c;return guide()}
   if(k){try{await navigator.clipboard.writeText(k.dataset.k)}catch(_){}toast('Скопировано: '+k.dataset.k)}});
 
-guide();show('guide');(async()=>{render();try{const d=await api('init');$('#model').textContent=d.model||'авто';if(!d.premium)$('#lock').classList.add('on')}catch(e){$('#model').textContent='офлайн'}})();
+const bar=(v,m,c)=>`<div class=br><i style="width:${m?Math.min(100,v*100/m):0}%;${c?'background:'+c:''}"></i></div>`,nf=n=>Number(n||0).toLocaleString('ru');
+async function me(){
+  const el=$('#me');el.innerHTML='<p class=note>Загружаю…</p>';let d;
+  try{d=await api('profile')}catch(e){d={ok:false}}
+  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить профиль. Открой приложение кнопкой в боте.</p>';return}
+  const pl={admin:['Админ','Без лимитов','#7a5cff','#4326b8'],premium:['Premium','до '+d.until+' · осталось '+d.days_left+' дн.','#f0b84a','#b9741c'],free:['Бесплатный',d.free_limit?d.free_limit+' запросов ИИ в день':'Без лимита','#6b7a90','#38465a']}[d.plan];
+  let h=`<div class=pc style="background:linear-gradient(135deg,${pl[2]},${pl[3]})">${sv('gem','bg')}<small>Твой тариф</small><h2>${pl[0]}</h2><p>${pl[1]}</p></div>
+  <div class=box2><div class=rw><span>Запросов сегодня</span><b>${d.req}${d.free_limit?' / '+d.free_limit:''}</b></div>${d.free_limit?bar(d.req,d.free_limit):''}
+  <div class=rw><span>Токенов сегодня</span><b>${nf(d.tokens)}</b></div><div class=rw><span>Токенов за 30 дней</span><b>${nf(d.tokens30)}</b></div>`;
+  if(d.opus!=null)h+=`<div class=rw><span>Claude Opus</span><b>${nf(d.opus)} / ${nf(d.cap)}</b></div>`+bar(d.opus,d.cap,'var(--vio)');
+  h+='</div>';
+  if(d.plan!=='admin'){h+=`<h3 class=sh>${d.plan==='premium'?'Продлить Premium':'Premium'}</h3>`+(d.trial?`<button class=trial data-t2>🎁 Попробовать ${d.trial} дн. бесплатно</button>`:'')
+    +d.plans.map(p=>`<button class="st buy" data-d="${p.days}"><div class=sn style="background:linear-gradient(135deg,#f0b84a,#b9741c)">${sv('gem')}</div><div><b>${p.days} дней</b><small>${p.stars} Stars</small></div><span class=pbtn>Купить</span></button>`).join('')
+    +'<p class=note>Оплата в Telegram Stars. Вопросы по оплате: /paysupport</p>'}
+  if(d.ref_link)h+=`<h3 class=sh>Пригласи друга</h3><div class=box2><p style="margin:0 0 8px">За каждого друга, купившего Premium, ты получаешь <b>${d.ref_days} дн.</b> бесплатно. Приглашено: <b>${d.invited}</b></p><div class=lk>${esc(d.ref_link)}</div><div class=two><button class=ghost data-k="${esc(d.ref_link)}">Копировать</button><button class="ghost g2" data-sh="${esc(d.ref_link)}">Поделиться</button></div></div>`;
+  el.innerHTML=h}
+$('#me').addEventListener('click',async e=>{
+  const bd=e.target.closest('[data-d]'),tr=e.target.closest('[data-t2]');
+  if(bd){hap();const r=await api('invoice',{days:+bd.dataset.d});if(!r.ok||!r.url)return toast(r.error||'Не удалось создать счёт');
+    if(!tg||!tg.openInvoice)return toast('Оплата доступна только в Telegram');
+    tg.openInvoice(r.url,s=>{if(s==='paid'){toast('Premium включён 🎉');setTimeout(()=>{me();init()},1500)}else if(s==='failed')toast('Оплата не прошла')});return}
+  if(tr){hap();const r=await api('trial');toast(r.ok?'Пробный период включён 🎁':r.error||'Недоступно');if(r.ok){me();init()}return}
+  const k=e.target.closest('[data-k]'),s=e.target.closest('[data-sh]');hap();
+  if(k){try{await navigator.clipboard.writeText(k.dataset.k)}catch(_){}toast('Скопировано')}
+  if(s){const u='https://t.me/share/url?url='+encodeURIComponent(s.dataset.sh)+'&text='+encodeURIComponent('Бот с ИИ, Claude Code и командами для чатов');tg?tg.openTelegramLink(u):window.open(u)}});
+
+/* ===== 4. подсветка синтаксиса ===== */
+const EXT={python:'py',javascript:'js',typescript:'ts',bash:'sh',shell:'sh',zsh:'sh',kotlin:'kt',rust:'rs',csharp:'cs','c++':'cpp',markdown:'md',yml:'yaml',text:'txt',plaintext:'txt'};
+const KWS={
+py:'and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield self cls',
+js:'async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while yield interface type enum implements public private protected readonly as namespace declare abstract',
+c:'abstract auto bool boolean break byte case catch char class const continue default delete do double else enum extends extern final finally float for fn fun func goto if implements import include inline instanceof int interface internal long namespace new object operator override package private protected public readonly register return sealed short signed sizeof static string struct super switch synchronized template this throw throws try typedef union unsigned using val var virtual void volatile when while',
+go:'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var',
+rs:'as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while',
+sh:'if then else elif fi for do done while until case esac function in echo export local return exit cd source set unset',
+sql:'select from where insert into values update set delete create table drop alter add join left right inner outer on group by order having limit offset as and or not null primary key foreign references default distinct union all index like in is between exists case when then else end'};
+const LIT='True|False|None|true|false|null|undefined|nil|NULL';
+const FAM={py:'py',python:'py',js:'js',javascript:'js',jsx:'js',mjs:'js',ts:'js',tsx:'js',typescript:'js',json:'json',c:'c',h:'c',cpp:'c','c++':'c',cs:'c',csharp:'c',java:'c',kt:'c',kotlin:'c',php:'c',swift:'c',dart:'c',scala:'c',go:'go',golang:'go',rs:'rs',rust:'rs',sh:'sh',bash:'sh',shell:'sh',zsh:'sh',sql:'sql',html:'markup',xml:'markup',svg:'markup',vue:'markup',css:'css',scss:'css',yaml:'conf',yml:'conf',toml:'conf',ini:'conf'};
+const famOf=(l,n)=>FAM[(l||'').toLowerCase()]||FAM[(((n||'').match(/\.(\w+)$/)||[])[1]||'').toLowerCase()]||'';
+const R={cC:/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/,cH:/#[^\n]*/,cS:/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/,cM:/<!--[\s\S]*?(?:-->|$)/,cK:/\/\*[\s\S]*?(?:\*\/|$)/,
+  sT:/"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)/,sB:/`(?:\\[\s\S]|[^`\\])*`?/,sQ:/"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?/,
+  jk:/"(?:\\.|[^"\\\n])*"(?=\s*:)/,n:/\b(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/i,tag:/<\/?[A-Za-z][\w:-]*|\/?>/,at:/[\w:-]+(?==)/,dec:/@\w+/,fn:/\b[A-Za-z_]\w*(?=\()/,ky:/[\w.-]+(?=\s*[:=])/};
+const RXC={},HC=new Map();
+function rxOf(f){
+  if(RXC[f])return RXC[f];
+  const P=[],hash=f==='py'||f==='sh'||f==='conf';
+  P.push(['hc',(f==='markup'?R.cM:f==='css'?R.cK:f==='sql'?R.cS:hash?R.cH:R.cC).source]);
+  if(f==='json')P.push(['hf',R.jk.source]);
+  P.push(['hs',(f==='py'?R.sT.source+'|':'')+(f==='js'||f==='go'?R.sB.source+'|':'')+R.sQ.source]);
+  if(f==='markup')P.push(['ht',R.tag.source],['hf',R.at.source]);
+  else{
+    if(f==='py'||f==='c'||f==='js')P.push(['ht',R.dec.source]);
+    if(f==='conf')P.push(['hf',R.ky.source]);
+    P.push(['hk','\\b(?:'+(KWS[f]?KWS[f].split(' ').join('|')+'|':'')+LIT+')\\b']);
+    P.push(['hn',R.n.source]);
+    if(f!=='json'&&f!=='conf')P.push(['hf',R.fn.source])}
+  return RXC[f]={re:new RegExp(P.map(p=>'('+p[1]+')').join('|'),f==='sql'?'gi':'g'),cls:P.map(p=>p[0])}}
+function hl(code,lang,name){
+  const k=lang+'|'+name+'|'+code;if(HC.has(k))return HC.get(k);
+  const f=famOf(lang,name);let out;
+  if(!f||code.length>60000)out=esc(code);
+  else{const {re,cls}=rxOf(f);re.lastIndex=0;let o='',last=0,m;
+    while((m=re.exec(code))){
+      if(m[0]===''){re.lastIndex++;continue}
+      let i=1;while(m[i]===undefined)i++;
+      o+=esc(code.slice(last,m.index))+'<span class='+cls[i-1]+'>'+esc(m[0])+'</span>';last=re.lastIndex}
+    out=o+esc(code.slice(last))}
+  if(HC.size>200)HC.clear();HC.set(k,out);return out}
+
+/* ===== 4. все файлы сессии архивом ===== */
+function files(){
+  const out=new Map();
+  M.forEach((m,mi)=>{if(m.r!=='a'||m.e)return;let n=0;
+    m.t.replace(/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,(_,l,c)=>{
+      c=c.replace(/\n$/,'');n++;
+      const ex=/^\s*(?:#|\/\/|--|<!--)\s*file:/i.test(c);let nm=fname(l,c,n);
+      if(!ex)nm=nm.replace(/^snippet\d*/,'snippet_'+(mi+1)+'_'+n);
+      nm=nm.replace(/[\\:*?"<>|]/g,'_');out.set(nm,{n:nm,l:l||'txt',c})})});
+  return [...out.values()]}
+$('#bf').onclick=()=>{const fl=files();
+  $('#sheet').innerHTML='<h3>Файлы сессии</h3>'+(fl.length?fl.map(f=>`<div class=fi><span>${esc(f.n)}</span><span>${esc(f.l)} · ${f.c.split('\n').length} стр.</span></div>`).join('')
+    +`<button class=big data-zip>📦 Все файлы архивом (${fl.length})</button><p class=note>В архив попадает последняя версия каждого файла. Он придёт в чат с ботом.</p>`
+    :'<p style="color:var(--mu)">Пока пусто — файлы появятся после первого ответа.</p>');
+  $('#drawer').classList.add('on')};
+$('#sheet').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-zip]');if(!b)return;hap();b.disabled=true;
+  try{const d=await api('zip',{files:files().map(f=>({name:f.n,code:f.c}))});toast(d.ok?'Архив отправлен в чат с ботом':d.error||'Не удалось отправить')}
+  catch(_){toast('Нет связи с ботом')}b.disabled=false});
+
+/* ===== 5. поиск по командам ===== */
+function gsearch(v){
+  const q=v.trim().toLowerCase(),r=$('#gres'),m=$('#gmain');if(!r||!m)return;
+  if(!q){r.innerHTML='';m.style.display='';return}
+  m.style.display='none';const hits=[];
+  CATS.forEach(c=>(c.cmds||[]).forEach(x=>{if((x[0]+' '+x[1]+' '+c.t).toLowerCase().includes(q))hits.push([c,x])}));
+  r.innerHTML=hits.length?hits.map(([c,x])=>`<button class=cmd data-k="${esc(x[0])}"><code>${esc(x[0])}</code><span>${x[1]}</span><small class=ct>${c.t}</small></button>`).join('')+'<p class=note>Нажми на команду, чтобы скопировать.</p>'
+    :'<p class=note>Ничего не нашлось. Попробуй другое слово.</p>'}
+$('#guide').addEventListener('input',e=>{if(e.target.id==='q')gsearch(e.target.value)});
+
+/* ===== 5. настройки: АФК, мост, характер ИИ ===== */
+let S=null,ADM=false,SSUB='main',AM='text',AD=null,UU=null;
+const ask=(msg,cb)=>{if(tg&&tg.showConfirm)tg.showConfirm(msg,ok=>ok&&cb());else if(confirm(msg))cb()};
+async function setS(b,ok){let r;try{r=await api('setsettings',b)}catch(_){toast('Нет связи с ботом');return false}
+  toast(r.ok?ok:r.error||'Не удалось');if(r.ok)await st();return r.ok}
+async function st(){
+  if(SSUB==='admin')return adminView();
+  const el=$('#st');if(!S)el.innerHTML='<p class=note>Загружаю…</p>';let d;
+  try{d=await api('settings')}catch(e){d={ok:false}}
+  if(!d.ok){el.innerHTML='<p class=note>Не удалось загрузить настройки. Открой приложение кнопкой в боте.</p>';return}
+  S=d;AM=d.afk.on?d.afk.mode:AM;drawSt()}
+function drawSt(){
+  const d=S,a=d.afk,lock='<p class=note style="margin:0">Доступно с Premium. Оформить можно во вкладке «Профиль».</p>';
+  let h='<div class=gh><h2>Настройки</h2><p>АФК, мост и характер ИИ — без команд.</p></div>';
+  h+=`<h3 class=sh><span class="dot${a.on?' on':''}"></span>АФК-автоответчик</h3><div class=box2>`;
+  if(!d.connected)h+='<p class=note style="margin:0">Бот не подключён к твоему аккаунту. Как подключить — вкладка «Команды», раздел «Подключение».</p>';
+  else h+=`<p style="margin:0 0 4px">${a.on?'Включён с '+esc(a.since)+' · режим: '+(a.mode==='ai'?'ИИ':'текст'):'Выключен'}</p>
+    <div class=seg><button data-am=text class="${AM==='text'?'on':''}">Текст</button><button data-am=ai class="${AM==='ai'?'on':''}">ИИ отвечает</button></div>
+    <textarea class=ta id=afkt maxlength=300 placeholder="${AM==='ai'?'Контекст для ИИ, например: на паре до 15:00':'Текст автоответа (можно оставить пустым)'}">${esc(a.text)}</textarea>
+    <div class=two style="margin-top:8px"><button class="ghost g2" data-afk=on>${a.on?'Сохранить':'Включить'}</button>${a.on?'<button class=ghost data-afk=off>Выключить</button>':''}</div>`;
+  h+='</div><h3 class=sh>🌉 Мост — автоперевод чата</h3><div class=box2>';
+  if(!d.full)h+=lock;
+  else h+=`<div class=rw><span>Твой язык</span></div><div class=two><input class=sq id=bme value="${esc(d.bridge_me)}" maxlength=30 style="margin:0;flex:1"><button class="ghost g2" data-bme style="flex:none;padding:0 18px">OK</button></div>`
+    +(d.bridge.length?d.bridge.map(c=>`<div class=fi><span>${esc(c.name)}</span><span>${esc(c.lang)} <b class=xb data-boff="${esc(c.chat)}">выкл</b></span></div>`).join(''):'<p class=note>Чатов с мостом пока нет.</p>')
+    +'<p class=note>Чтобы включить мост в чате, напиши там <b>.мост английский</b> (или другой язык). Сообщение с «!» в начале уйдёт без перевода.</p>';
+  h+='</div><h3 class=sh>🎭 Характер ИИ</h3><div class=box2>';
+  if(!d.full)h+=lock;
+  else h+=`<div>${d.personas.map(p=>`<button class="pill${d.persona===p.v?' on':''}" data-pk="${p.k}">${esc(p.t)}</button>`).join('')}</div>
+    <textarea class=ta id=pt maxlength=${d.persona_max} placeholder="Или опиши свой стиль ответов">${esc(d.persona)}</textarea>
+    <div class=two style="margin-top:8px"><button class="ghost g2" data-ps>Сохранить</button><button class=ghost data-poff>Сбросить</button></div>`;
+  h+='</div>'+(ADM?'<button class=ghost style="width:100%;margin-top:6px" data-adm>🛡 Мини-админка</button>':'');
+  $('#st').innerHTML=h}
+$('#st').addEventListener('click',async e=>{
+  const g=k=>e.target.closest('['+k+']');hap();
+  if(g('data-sb')){SSUB='main';UU=null;return st()}
+  if(g('data-adm')){SSUB='admin';return st()}
+  const am=g('data-am');
+  if(am){AM=am.dataset.am;document.querySelectorAll('[data-am]').forEach(b=>b.classList.toggle('on',b===am));
+    $('#afkt').placeholder=AM==='ai'?'Контекст для ИИ, например: на паре до 15:00':'Текст автоответа (можно оставить пустым)';return}
+  const af=g('data-afk');
+  if(af){const on=af.dataset.afk==='on';return setS({kind:'afk',mode:on?AM:'off',text:($('#afkt')||{}).value||''},on?'АФК включён':'АФК выключен')}
+  if(g('data-bme'))return setS({kind:'bridge_me',lang:$('#bme').value},'Язык сохранён');
+  const bo=g('data-boff');if(bo)return setS({kind:'bridge_off',chat:bo.dataset.boff},'Мост выключен');
+  const pk=g('data-pk');if(pk)return setS({kind:'persona',key:pk.dataset.pk},'Характер выбран');
+  if(g('data-ps'))return setS({kind:'persona',text:$('#pt').value},'Характер сохранён');
+  if(g('data-poff'))return setS({kind:'persona',key:'off'},'Характер сброшен');
+  /* мини-админка */
+  const aa=g('data-aa');
+  if(aa)return ask(aa.dataset.q,async()=>{const r=await api('adminact',{act:aa.dataset.aa});toast(r.ok?r.msg:r.error||'Не удалось');if(r.ok)adminView()});
+  if(g('data-find')){const v=$('#uid').value.trim();if(!v)return toast('Введи Telegram ID');
+    const r=await api('adminact',{act:'find',uid:v});if(!r.ok)return toast(r.error||'Не найдено');UU=r.user;drawUser();return}
+  const ug=g('data-ug');
+  if(ug)return ask('Выдать '+ug.dataset.ug+' дн. Premium пользователю '+UU.id+'?',async()=>{
+    const r=await api('adminact',{act:'grant',uid:UU.id,days:+ug.dataset.ug});toast(r.ok?r.msg:r.error||'Не удалось');if(r.ok){UU=r.user;drawUser()}});
+  if(g('data-ur'))return ask('Отозвать Premium у '+UU.id+'?',async()=>{
+    const r=await api('adminact',{act:'revoke',uid:UU.id});toast(r.ok?r.msg:r.error||'Не удалось');if(r.ok){UU=r.user;drawUser()}})});
+
+/* ===== 6. мини-админка ===== */
+async function adminView(){
+  const el=$('#st');el.innerHTML='<button class=back data-sb>‹ Настройки</button><p class=note>Загружаю…</p>';let d;
+  try{d=await api('admin')}catch(e){d={ok:false}}
+  if(!d.ok){SSUB='main';el.innerHTML='<p class=note>Нет доступа к админке.</p>';return}
+  AD=d;drawAdmin()}
+function drawAdmin(){
+  const d=AD,s=d.stats,P=k=>d.perms.includes(k);
+  let h=`<button class=back data-sb>‹ Настройки</button><div class=gh><h2>Мини-админка</h2><p>${d.main?'Главный админ · все права':'Админ · прав: '+d.perms.length}</p></div>`;
+  if(s)h+=`<div class=stat>${[['Пользователей',nf(s.users)],['Подключили бота',nf(s.connected)],['Писали боту',nf(s.chat)],['С ограничениями',nf(s.restricted)],['Токенов сегодня',nf(s.tokens)],['АФК включён',nf(s.afk)],['Замучено чатов',nf(s.muted)],['Спам-задач',nf(s.spam)]].map(x=>`<div><b>${x[1]}</b><small>${x[0]}</small></div>`).join('')}</div><p class=note>Аптайм ${esc(s.uptime)} · режим ${esc(s.mode)}</p>`;
+  else h+='<p class=note>Статистика скрыта: нет права «Статистика».</p>';
+  const act=[['mutes_clear','🧹 Снять все муты','mutes','Снять все муты?'],['spam_stop','🛑 Остановить спам','spam','Остановить все спам-задачи?'],['aireset','♻️ Сбросить ИИ-диалоги','ai','Сбросить все ИИ-диалоги?']].filter(x=>P(x[2]));
+  if(act.length)h+='<h3 class=sh>Действия</h3>'+act.map(x=>`<button class="ghost danger" style="width:100%;margin-bottom:8px" data-aa="${x[0]}" data-q="${x[3]}">${x[1]}</button>`).join('');
+  if(P('users'))h+='<h3 class=sh>Пользователь</h3><div class=two><input class=sq id=uid inputmode=numeric placeholder="Telegram ID" style="margin:0;flex:1"><button class="ghost g2" data-find style="flex:none;padding:0 18px">Найти</button></div><div id=ures></div>';
+  $('#st').innerHTML=h;if(UU)drawUser()}
+function drawUser(){
+  const u=UU,box=$('#ures');if(!box)return;
+  const pl={admin:'админ',premium:'Premium до '+u.until,free:'бесплатный'}[u.plan];
+  box.innerHTML=`<div class=box2 style="margin-top:10px"><div class=rw><span>Имя</span><b>${esc(u.name)}</b></div><div class=rw><span>ID</span><b>${u.id}</b></div><div class=rw><span>Тариф</span><b>${esc(pl)}</b></div>
+    <div class=rw><span>Подключил бота</span><b>${u.connected?'да':'нет'}</b></div><div class=rw><span>Ограничения</span><b>${u.restricted?'есть':'нет'}</b></div>`
+    +(AD.main?'<div class=two style="margin-top:8px"><button class=ghost data-ug=7>+7 дн.</button><button class=ghost data-ug=30>+30 дн.</button><button class="ghost danger" data-ur>Отозвать</button></div>':'')+'</div>'}
+
+/* демо-ответы для вкладок 5–6 вне Telegram */
+function demoX(p,b){
+  if(p==='settings')return{ok:true,connected:true,full:true,afk:{on:false,mode:'text',text:'',since:''},bridge_me:'русский',bridge:[{chat:'1',name:'Anna',lang:'английский'}],persona:'',persona_max:500,
+    personas:[{k:'teacher',t:'🎓 Учитель',v:'a'},{k:'short',t:'⚡ Кратко',v:'b'},{k:'coder',t:'👨‍💻 Senior-разработчик',v:'c'},{k:'friend',t:'🤝 Друг',v:'d'}]};
+  if(p==='setsettings'||p==='zip')return{ok:true};
+  if(p==='admin')return{ok:true,main:true,perms:['users','mutes','spam','ai','stats'],stats:{users:1240,connected:310,chat:980,restricted:4,tokens:1850000,afk:12,muted:7,spam:0,uptime:'3д 4ч 12м',mode:'webhook'}};
+  if(p==='adminact')return{ok:true,msg:'Готово',user:{id:+(b.uid||1),name:'Демо',plan:'free',until:'',connected:true,chat:true,restricted:false}};
+  return null}
+
+guide();show('guide');async function init(){try{const d=await api('init');ADM=!!d.admin;$('#model').textContent=d.model||'авто';$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
+render();init();
 </script></body></html>
