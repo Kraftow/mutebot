@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Claude Code</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#0d0c13;--bg2:#15131d;--ln:#272435;--tx:#ece9f6;--mu:#8a86a0;--gold:#f0b84a;--vio:#9b8cff;--ok:#5fd4a0;--err:#ff7a8a;
+--mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;--sans:-apple-system,"Segoe UI",Roboto,system-ui,sans-serif}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 var(--sans)}
+body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--ln)}
+.logo{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--gold),#d9822b);display:grid;place-items:center;color:#2a1a00;font:700 15px var(--mono)}
+header h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
+.chip{font:12px var(--mono);color:var(--mu);border:1px solid var(--ln);border-radius:20px;padding:3px 9px;max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp{flex:1}.ib{width:34px;height:34px;border-radius:10px;border:1px solid var(--ln);display:grid;place-items:center;font-size:15px}
+.ib:active{background:var(--bg2)}
+#feed{flex:1;overflow-y:auto;padding:16px 14px 8px;scroll-behavior:smooth}
+.u{margin:18px 0 6px;display:flex;gap:8px}
+.u:before{content:">";font:600 15px var(--mono);color:var(--gold);margin-top:1px}
+.u div{white-space:pre-wrap;word-break:break-word;color:var(--tx);font-weight:500}
+.a{margin:6px 0 14px;padding-left:14px;border-left:2px solid var(--vio);word-break:break-word}
+.a p{margin:.45em 0;white-space:pre-wrap}.a ul{margin:.4em 0;padding-left:18px}
+.a code.i{font:13px var(--mono);background:var(--bg2);border:1px solid var(--ln);border-radius:5px;padding:1px 5px}
+.file{margin:10px 0;border:1px solid var(--ln);border-left:3px solid var(--gold);border-radius:10px;background:var(--bg2);overflow:hidden}
+.fh{display:flex;align-items:center;gap:6px;padding:7px 8px 7px 12px;border-bottom:1px solid var(--ln)}
+.fn{font:600 12.5px var(--mono);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lg{font:11px var(--mono);color:var(--mu)}
+.fh button{font-size:12px;color:var(--gold);padding:4px 8px;border-radius:7px;border:1px solid var(--ln)}
+.fh button:active{background:var(--ln)}
+pre{margin:0;padding:10px 12px;max-height:280px;overflow:auto;font:12.5px/1.55 var(--mono);color:#d8d4ea;tab-size:2}
+.work{display:flex;flex-direction:column;gap:4px;padding-left:14px;border-left:2px solid var(--ln);margin:8px 0;font:13px var(--mono);color:var(--mu)}
+.work b{color:var(--gold);font-weight:500;animation:p 1.1s infinite}
+.work .d{color:var(--ok)}
+@keyframes p{50%{opacity:.35}}
+.err{color:var(--err);font:13px var(--mono);padding-left:14px}
+.empty{padding:34px 4px 0}
+.empty h2{font-size:22px;margin:0 0 6px;font-weight:650}.empty p{color:var(--mu);margin:0 0 18px}
+.ex{display:block;width:100%;text-align:left;padding:12px 14px;margin-bottom:8px;border:1px solid var(--ln);border-radius:12px;background:var(--bg2)}
+.ex:active{border-color:var(--gold)}.ex small{display:block;color:var(--mu);font:12px var(--mono);margin-top:2px}
+#bar{padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--ln);background:var(--bg)}
+.box{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--ln);border-radius:16px;background:var(--bg2);padding:6px 6px 6px 12px}
+.box:focus-within{border-color:var(--gold)}
+textarea{flex:1;resize:none;background:none;border:0;outline:0;color:var(--tx);font:15px/1.45 var(--sans);max-height:140px;padding:6px 0}
+#go{width:38px;height:38px;border-radius:12px;background:var(--gold);color:#2a1a00;font:700 18px var(--mono)}
+#go:disabled{opacity:.35}
+#drawer{position:fixed;inset:0;background:#000a;display:none;z-index:5}
+#drawer.on{display:block}
+#sheet{position:absolute;left:0;right:0;bottom:0;max-height:70%;overflow:auto;background:var(--bg2);border-radius:18px 18px 0 0;padding:16px 14px calc(18px + env(safe-area-inset-bottom));border-top:1px solid var(--ln)}
+#sheet h3{margin:0 0 10px;font-size:15px}
+.fi{display:flex;justify-content:space-between;width:100%;padding:11px 4px;border-bottom:1px solid var(--ln);font:13px var(--mono)}
+.fi span:last-child{color:var(--mu)}
+#lock{position:fixed;inset:0;background:var(--bg);z-index:9;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:30px;gap:10px}
+#lock.on{display:flex}#lock h2{margin:6px 0 0}#lock p{color:var(--mu);margin:0 0 10px;max-width:300px}
+.big{padding:12px 22px;border-radius:14px;background:var(--gold);color:#2a1a00;font-weight:650}
+#toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:8px 14px;border-radius:20px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:20}
+#toast.on{opacity:1}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;scroll-behavior:auto!important}}
+</style></head><body>
+<header><div class="logo">&gt;_</div><h1>Claude Code</h1><span class="chip" id="model">…</span><span class="sp"></span>
+<button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
+<div id="feed"></div>
+<div id="bar"><div class="box"><textarea id="in" rows="1" placeholder="Опиши задачу или вставь код…"></textarea><button id="go">↑</button></div></div>
+<div id="drawer"><div id="sheet"></div></div>
+<div id="lock"><div class="logo" style="width:54px;height:54px;font-size:26px;border-radius:16px">&gt;_</div><h2>Claude Code — для Premium</h2>
+<p>Пиши код, правь баги и получай готовые файлы прямо в чат. Оформи подписку командой /premium в чате с ботом.</p><button class="big" id="buy">Закрыть</button></div>
+<div id="toast"></div>
+<script>
+const tg=window.Telegram&&Telegram.WebApp,$=s=>document.querySelector(s),DEMO=!tg||!tg.initData;
+if(tg){tg.ready();tg.expand();try{tg.setHeaderColor('#0d0c13');tg.setBackgroundColor('#0d0c13')}catch(e){}}
+const hap=()=>{try{tg.HapticFeedback.impactOccurred('light')}catch(e){}};
+let M=[],busy=false,CODES=[];
+try{M=JSON.parse(localStorage.getItem('cc1')||'[]')}catch(e){}
+const save=()=>{try{localStorage.setItem('cc1',JSON.stringify(M.slice(-40)))}catch(e){}};
+const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),1600)}
+async function api(p,b){
+  if(DEMO)return demo(p,b);
+  const r=await fetch('/api/cc/'+p,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(b||{})});
+  return r.json()}
+function demo(p,b){return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим'}:p==='send'?{ok:true}:
+ {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
+function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+l:'')}
+function fmt(t){
+  let out='',last=0,re=/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,m,n=0;
+  const txt=s=>{s=esc(s).replace(/`([^`\n]+)`/g,'<code class=i>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
+    const L=s.split('\n');let h='',ul=false;for(const x of L){const b=x.match(/^\s*[-•*] (.*)/);
+      if(b){if(!ul){h+='<ul>';ul=true}h+='<li>'+b[1]+'</li>'}else{if(ul){h+='</ul>';ul=false}if(x.trim())h+='<p>'+x+'</p>'}}
+    return h+(ul?'</ul>':'')};
+  while((m=re.exec(t))){out+=txt(t.slice(last,m.index));const code=m[2].replace(/\n$/,'');CODES.push(code);const id=CODES.length-1,name=fname(m[1],code,++n);
+    out+=`<div class=file><div class=fh><span class=fn>${esc(name)}</span><span class=lg>${m[1]||'txt'}</span><button data-c=${id} data-n="${esc(name)}" data-a=cp>Копировать</button><button data-c=${id} data-n="${esc(name)}" data-a=sd>В чат</button></div><pre>${esc(code)}</pre></div>`;
+    last=re.lastIndex;if(m[0]==='')re.lastIndex++}
+  return out+txt(t.slice(last))}
+function render(){
+  CODES=[];const f=$('#feed');
+  if(!M.length){f.innerHTML=`<div class=empty><h2>Что будем делать?</h2><p>Опиши задачу — получишь готовые файлы с кодом. Их можно скопировать или отправить в чат.</p>
+  <button class=ex data-p="Напиши Telegram-бота на aiogram 3 с командой /start и inline-кнопками">Telegram-бот на aiogram<small>новый проект</small></button>
+  <button class=ex data-p="Найди и исправь баги в моём коде. Вот он:\n\n">Найти баги<small>вставь код следующим сообщением</small></button>
+  <button class=ex data-p="Сделай рефакторинг: упрости и раздели на функции. Вот код:\n\n">Рефакторинг<small>чище и короче</small></button>
+  <button class=ex data-p="Объясни, как работает этот код, по шагам:\n\n">Объяснить код<small>разбор по шагам</small></button></div>`;return}
+  f.innerHTML=M.map(m=>m.r==='u'?`<div class=u><div>${esc(m.t)}</div></div>`:m.e?`<div class=err>✕ ${esc(m.t)}</div>`:`<div class=a>${fmt(m.t)}</div>`).join('');
+  f.scrollTop=f.scrollHeight}
+function work(){
+  const s=['Читаю задачу','Пишу код','Собираю файлы'],e=document.createElement('div');e.className='work';e.id='wk';let i=0,t0=Date.now();
+  const draw=()=>{e.innerHTML=s.map((x,k)=>k<i?`<span class=d>✓ ${x}</span>`:k===i?`<b>● ${x}… ${Math.round((Date.now()-t0)/1000)}с</b>`:`<span>○ ${x}</span>`).join('')};
+  draw();$('#feed').append(e);$('#feed').scrollTop=1e9;
+  const iv=setInterval(()=>{if(Date.now()-t0>(i+1)*5000&&i<2)i++;draw()},500);return()=>{clearInterval(iv);e.remove()}}
+async function send(t){
+  t=(t||$('#in').value).trim();if(!t||busy)return;
+  if(t==='/clear'){M=[];save();render();$('#in').value='';return}
+  busy=true;$('#go').disabled=true;$('#in').value='';fit();hap();M.push({r:'u',t});save();render();const stop=work();
+  try{const d=await api('chat',{messages:M.filter(x=>!x.e).map(x=>({role:x.r==='u'?'user':'assistant',content:x.t}))});
+    M.push(d.ok?{r:'a',t:d.answer}:{r:'a',e:1,t:d.error||'Не удалось получить ответ'})}
+  catch(e){M.push({r:'a',e:1,t:'Нет связи с ботом. Проверь интернет и попробуй снова.'})}
+  stop();busy=false;$('#go').disabled=false;save();render();hap()}
+const fit=()=>{const i=$('#in');i.style.height='auto';i.style.height=Math.min(i.scrollHeight,140)+'px'};
+$('#in').addEventListener('input',fit);$('#go').onclick=()=>send();
+$('#in').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();send()}});
+$('#feed').addEventListener('click',async e=>{
+  const x=e.target.closest('[data-p]');if(x){$('#in').value=x.dataset.p;fit();$('#in').focus();return}
+  const b=e.target.closest('button[data-a]');if(!b)return;const code=CODES[b.dataset.c];hap();
+  if(b.dataset.a==='cp'){try{await navigator.clipboard.writeText(code)}catch(_){const t=document.createElement('textarea');t.value=code;document.body.append(t);t.select();document.execCommand('copy');t.remove()}toast('Скопировано')}
+  else{const d=await api('send',{name:b.dataset.n,code});toast(d.ok?'Файл отправлен в чат с ботом':d.error||'Не удалось отправить')}});
+$('#bn').onclick=()=>{if(M.length&&!confirm('Начать новую сессию? История очистится.'))return;M=[];save();render()};
+$('#bf').onclick=()=>{const fl=[];M.forEach((m,mi)=>{if(m.r==='a'&&!m.e){let n=0;m.t.replace(/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,(_,l,c)=>{fl.push([fname(l,c.replace(/\n$/,''),++n),l||'txt',c.split('\n').length])})}});
+  $('#sheet').innerHTML='<h3>Файлы сессии</h3>'+(fl.length?fl.map(f=>`<div class=fi><span>${esc(f[0])}</span><span>${f[1]} · ${f[2]} стр.</span></div>`).join(''):'<p style="color:var(--mu)">Пока пусто — файлы появятся после первого ответа.</p>');
+  $('#drawer').classList.add('on')};
+$('#drawer').onclick=e=>{if(e.target.id==='drawer')e.target.classList.remove('on')};
+$('#buy').onclick=()=>{try{tg.sendData('premium')}catch(e){}tg&&tg.close()};
+(async()=>{render();try{const d=await api('init');$('#model').textContent=d.model||'авто';if(!d.premium)$('#lock').classList.add('on')}catch(e){$('#model').textContent='офлайн'}})();
+</script></body></html>
