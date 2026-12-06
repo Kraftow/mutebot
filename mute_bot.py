@@ -3268,6 +3268,10 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         first.append(KeyboardButton(
             text=CODE_FILE_BTN + _FILE_BTN_LABEL[code_file_mode.get(uid, "auto")]))
     rows = [first]
+    if WEBHOOK_BASE:                               # 📱 приложение: команды и Claude Code (у всех)
+        from aiogram.types import WebAppInfo
+        rows.insert(0, [KeyboardButton(text="📱 Приложение",
+                                       web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))])
     second = [KeyboardButton(text=PREMIUM_BTN), KeyboardButton(text=BTN_TUT)]
     if is_panel_admin(uid):
         second.append(KeyboardButton(text=ADMIN_BTN))
@@ -3690,7 +3694,7 @@ def make_premium_banner() -> bytes:
     cv.text((516, 235), "PREMIUM", 126, GOLD, True, "lm")
     cv.text((520, 330), "Claude Opus и все модели ИИ", 36, WHITE, True, "lm")
     x = 520
-    for s in ("Без лимитов", "Выбор модели", "Свой стиль"):
+    for s in ("Claude Code", "Без лимитов", "Выбор модели"):
         w = cv.tw(s, 26, True) + 44
         cv.rr((x, 392, x + w, 448), 28, (255, 255, 255, 40), (255, 255, 255, 120), 2)
         cv.text((x + w / 2, 420), s, 26, WHITE, True, "mm")
@@ -3710,8 +3714,8 @@ def make_premium_anim() -> bytes:
     W, H, N = 640, 360, 40
     S = _Cv.S
     base = _Cv(W, H, (30, 10, 84), (118, 34, 164))
-    feats = ["Без лимита запросов", "GPT · Gemini · DeepSeek", "Claude Opus", "Свой характер ИИ",
-             ".итог  .перевод  .тон", "Память: ИИ знает тебя"]
+    feats = ["НОВОЕ: Claude Code", "Без лимита запросов", "GPT · Gemini · DeepSeek", "Claude Opus",
+             ".итог  .перевод  .тон", "Свой характер ИИ"]
     lowest = min(st for _, st in PREMIUM_PLANS)
     price = f"от {lowest} Stars" + (f"  ·  {PREMIUM_TRIAL_DAYS} дн. бесплатно" if PREMIUM_TRIAL_DAYS > 0 else "")
     bokeh = [(80, 60, 70, 0.0, 1), (560, 300, 90, 0.3, 1), (330, 40, 50, 0.6, 2),
@@ -4018,6 +4022,11 @@ def promo_state() -> dict:
     return p
 
 
+CC_AD = ("🔥🔥 <b>НОВИНКА: CLAUDE CODE В TELEGRAM</b> 🔥🔥\n"
+         "💻 Пиши задачу — получай готовые файлы с кодом, правь баги и делай рефакторинг прямо в приложении бота.\n"
+         "👇 Нажми <b>«Открыть Claude Code»</b>")
+
+
 def ad_text(variant: int) -> str:
     plans = " · ".join(f"{d} дн. — <b>{st}⭐</b>" for d, st in PREMIUM_PLANS)
     free = (f"Сейчас бесплатно — {FREE_DAILY_REQUESTS} запросов ИИ в день. " if FREE_DAILY_REQUESTS > 0 else "")
@@ -4039,11 +4048,15 @@ def ad_text(variant: int) -> str:
          "🎭 <code>.тон дерзко</code> — перепишет твоё сообщение в нужном тоне\n"
          "🧠 Память: ИИ знает факты о тебе и пишет за тебя как ты"),
     ][variant % 4]
-    return body + f"\n\n💰 {plans}\nОплата — Telegram Stars ⭐"
+    return CC_AD + "\n\n" + body + f"\n\n💰 {plans}\nОплата — Telegram Stars ⭐"
 
 
 def ad_kb(uid: int, optout_btn: bool = True) -> InlineKeyboardMarkup:
     rows = [[btn(f"⭐ {d} дн. — {st} Stars", f"pr:buy:{d}")] for d, st in PREMIUM_PLANS]
+    if WEBHOOK_BASE:                               # главная кнопка рекламы — Claude Code
+        from aiogram.types import WebAppInfo
+        rows.insert(0, [InlineKeyboardButton(text="💻🔥 Открыть Claude Code",
+                                             web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))])
     if PREMIUM_TRIAL_DAYS > 0 and uid not in prem()["trial_used"] and not has_full_ai(uid):
         rows.append([btn(f"🎁 Попробовать бесплатно ({PREMIUM_TRIAL_DAYS} дн.)", "pr:trial")])
     rows.append([btn("💎 Подробнее", "ad:view")])
@@ -4205,7 +4218,7 @@ _ad_running = False
 def ad2_text() -> str:
     plans = "  ·  ".join(f"{d} дн. — <b>{st}⭐</b>" for d, st in PREMIUM_PLANS)
     trial = f"\n🎁 Пробный период — {PREMIUM_TRIAL_DAYS} дн. бесплатно" if PREMIUM_TRIAL_DAYS > 0 else ""
-    return ("💎 <b>Premium — ИИ без границ</b>\n\n"
+    return (CC_AD + "\n\n" + "💎 <b>Premium — ИИ без границ</b>\n\n"
             "♾ Без лимита запросов\n"
             "🧠 Claude Opus, GPT, Gemini, DeepSeek — модель выбираешь сам\n"
             "🎭 Свой характер ИИ и память о тебе\n"

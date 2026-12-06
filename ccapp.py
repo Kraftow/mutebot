@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message, WebAppInfo)
+                           InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 
 HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_code_app.html")
 MAX_MSGS, MAX_LEN, AUTH_TTL = 24, 12000, 86400
@@ -112,8 +112,18 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
             await m.answer("Мини-приложению нужен webhook-режим (задай WEBHOOK_URL).")
             return
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text="💻 Открыть Claude Code", web_app=WebAppInfo(url=base_url.rstrip("/") + "/cc"))]])
-        await m.answer("💻 <b>Claude Code</b>: пиши задачу, получай готовые файлы.", reply_markup=kb, parse_mode="HTML")
+            text="📱 Открыть приложение", web_app=WebAppInfo(url=base_url.rstrip("/") + "/cc"))]])
+        await m.answer("📱 <b>Приложение</b>: все команды бота и Claude Code.", reply_markup=kb, parse_mode="HTML")
 
     dp.message.register(cmd_cc, Command("cc"))
     dp.message.handlers.insert(0, dp.message.handlers.pop())   # поверх общего обработчика текста
+
+    async def _menu() -> None:
+        if base_url:
+            try:
+                await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                    text="Команды", web_app=WebAppInfo(url=base_url.rstrip("/") + "/cc")))
+            except Exception as e:
+                print("Кнопка меню приложения:", e)
+
+    dp.startup.register(_menu)
