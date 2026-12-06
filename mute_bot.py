@@ -257,10 +257,19 @@ def provider_slot(cfg: dict):
     """async with provider_slot(cfg): — для Opus пускает не больше OPUS_CONCURRENCY запросов разом."""
     if cfg.get("env") != "OPUS_API_KEY":
         return contextlib.nullcontext()
-    sem = _prov_slots.get("opus")
+    k = "opus:" + hashlib.sha1((cfg.get("key") or "").encode()).hexdigest()[:10]   # лимит прокси — на каждый ключ свой
+    sem = _prov_slots.get(k)
     if sem is None:
-        sem = _prov_slots["opus"] = asyncio.Semaphore(OPUS_CONCURRENCY)
+        sem = _prov_slots[k] = asyncio.Semaphore(OPUS_CONCURRENCY)
     return sem
+
+
+def key_busy(pid: str, key: str) -> bool:
+    """True, если у ключа Opus сейчас занят весь лимит одновременных запросов."""
+    if pid != "opus":
+        return False
+    sem = _prov_slots.get("opus:" + hashlib.sha1((key or "").encode()).hexdigest()[:10])
+    return bool(sem and sem.locked())
 
 
 def auth_headers(cfg: dict) -> dict:
@@ -304,6 +313,8 @@ def ai_key_attempts(pid: str, cfg: dict, uid: int | None) -> list[tuple[str | No
     env = ENV_KEYS.get(pid)
     if env and env not in [x[1] for x in out]:
         out.append((None, env))
+    if pid == "opus" and len(out) > 1:                 # несколько ключей Claude: сначала свободные, занятые — в конец
+        out.sort(key=lambda x: key_busy(pid, x[1]))
     return out
 
 
@@ -647,6 +658,15 @@ GEMINI_FALLBACKS = [x.strip() for x in os.getenv(
 
 # Какая модель реально ответила на последний запрос (ставится в _ask_ai_once / ask_gemini).
 ai_model_used: contextvars.ContextVar[str] = contextvars.ContextVar("ai_model_used", default="")
+# Если выбранная модель (например Claude) не ответила и бот подменил её запасной — здесь причина, чтобы это было видно
+ai_fallback_note: contextvars.ContextVar[str] = contextvars.ContextVar("ai_fallback_note", default="")
+
+
+def _fallback_prefix(answer: str) -> str:
+    note = ai_fallback_note.get()
+    if not note or answer.startswith("⚠️"):
+        return ""
+    return f"⚠️ Выбранная модель не ответила: {note}\nОтветила запасная.\n\n"
 # Подпись «модель: текст» в чатах с другими людьми (.ии, АФК) по умолчанию выключена,
 # чтобы собеседник не видел название модели. Включить: AI_TAG_IN_CHATS=1
 AI_TAG_IN_CHATS = os.getenv("AI_TAG_IN_CHATS", "0") == "1"
@@ -659,6 +679,7 @@ def _u16(text: str) -> int:
 def tag_plain(answer: str, head: str = "") -> tuple[str, list[MessageEntity] | None]:
     """head + «модель: ответ». Название модели — жирным (через entities, ответ не трогаем)."""
     model = ai_model_used.get()
+    head = _fallback_prefix(answer) + head
     if not model or answer.startswith("⚠️"):
         return head + answer, None
     return (f"{head}{model}: {answer}",
@@ -668,7 +689,8 @@ def tag_plain(answer: str, head: str = "") -> tuple[str, list[MessageEntity] | N
 def tag_md(answer: str) -> str:
     """«**модель**: ответ» для ответов, которые выводятся через markdown → HTML (режим кода)."""
     model = ai_model_used.get()
-    return answer if not model or answer.startswith("⚠️") else f"**{model}**: {answer}"
+    pre = _fallback_prefix(answer).replace("\n", "\n\n", 1) if _fallback_prefix(answer) else ""
+    return answer if not model or answer.startswith("⚠️") else f"{pre}**{model}**: {answer}"
 
 
 def tag_chat(answer: str) -> str:
@@ -735,6 +757,7 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
 
 async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
                  timeout: int = 90, task: str | None = None) -> str:
+    ai_fallback_note.set("")
     ans = await _ask_ai_once(messages, system, uid, timeout, task)
     if (task and (ai_choice.get("tasks") or {}).get(task)
             and ans.startswith(("⚠️ Ошибка ИИ (404)", "⚠️ Ошибка ИИ (410)"))):
@@ -752,6 +775,7 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
         finally:
             _skip_pick.reset(tok)
         if not ans2.startswith("⚠️"):
+            ai_fallback_note.set(ans.removeprefix("⚠️").strip()[:220])
             return ans2
     return ans
 
@@ -801,6 +825,8 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
             return ans
         last = ans
         retry = status in KEY_RETRY_CODES or any(w in ans.lower() for w in QUOTA_WORDS)
+        if status == 429 and "concurrent" in ans.lower():
+            continue                        # ключ просто занят другим запросом — не отправляем его на паузу
         if kid and retry:
             kind = key_pool.mark_fail(kid, status, ans)
             print(f"Ключ {kid} ({pid}): {kind}, пробую следующий")
@@ -2396,6 +2422,14 @@ def parse_duration(text: str) -> int | None:
     return (int(h.group(1)) if h else 0) * 3600 + (int(mi.group(1)) if mi else 0) * 60
 
 
+def _opus_keys_text(cfg: dict) -> str:
+    n_pool = sum(1 for k in key_pool.keys if k["pid"] == "opus" and k.get("enabled", True))
+    n = n_pool + (1 if ENV_KEYS.get("opus") else 0)
+    if not n:
+        return "❌ нет ключей (OPUS_API_KEY или «Ключи» в приложении)"
+    return f"✅ {n} шт. (Render: {'да' if ENV_KEYS.get('opus') else 'нет'}, в пуле: {n_pool})"
+
+
 async def opus_view(viewer: int) -> tuple[str, InlineKeyboardMarkup]:
     st = opus_state()
     opus_roll_window()
@@ -2410,7 +2444,7 @@ async def opus_view(viewer: int) -> tuple[str, InlineKeyboardMarkup]:
              for i, (u, r) in enumerate(rows_u[:15], 1)]
     cfg = AI_PROVIDERS["opus"]
     text = (f"🎼 <b>Токены Claude (Opus Proxy)</b>\n"
-            f"Ключ: {'✅ задан' if cfg['key'] else '❌ нет OPUS_API_KEY'} · модель <code>{html_escape(cfg['model'])}</code>\n"
+            f"Ключи: {_opus_keys_text(cfg)} · модель <code>{html_escape(cfg['model'])}</code>\n"
             f"🔒 Доступен админам и подписчикам Premium (личный лимит {fmt_tokens(PREMIUM_OPUS_CAP)})\n\n"
             f"<code>{bar}</code> <b>{pct:.0f}%</b>\n"
             f"Потрачено: <b>{fmt_tokens(used)}</b> из <b>{fmt_tokens(limit)}</b>\n"
@@ -6893,7 +6927,14 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         answered = True
         ans = await ask_ai([{"role": "user", "content": "Ответь одним словом: ок"}],
                            "Отвечай очень коротко.", timeout=45)
-        res = ans[:300] if ans.startswith("⚠️") else f"✅ {current_ai()['label']}: {ans[:120]}"
+        note = ai_fallback_note.get()
+        if ans.startswith("⚠️"):
+            res = ans[:300]
+        elif note:                          # ответила запасная модель — не выдаём это за успех выбранной
+            res = (f"⚠️ {current_ai()['label']} НЕ ответил: {note}\n"
+                   f"Ответила запасная ({ai_model_used.get() or '?'}): {ans[:80]}")
+        else:
+            res = f"✅ {current_ai()['label']} ({ai_model_used.get() or '?'}): {ans[:120]}"
         await bot.send_message(admin_id, "🧪 " + res)
 
     elif act in ("aim", "aimx"):
