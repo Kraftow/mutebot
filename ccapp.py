@@ -300,7 +300,7 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         if base_url:
             try:
                 await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
-                    text="Команды", web_app=WebAppInfo(url=base_url.rstrip("/") + "/cc")))
+                    text="Открыть", web_app=WebAppInfo(url=base_url.rstrip("/") + "/cc")))
             except Exception as e:
                 print("Кнопка меню приложения:", e)
 

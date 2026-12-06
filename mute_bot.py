@@ -3652,10 +3652,6 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         first.append(KeyboardButton(
             text=CODE_FILE_BTN + _FILE_BTN_LABEL[code_file_mode.get(uid, "auto")]))
     rows = [first]
-    if WEBHOOK_BASE:                               # 📱 приложение: команды и Claude Code (у всех)
-        from aiogram.types import WebAppInfo
-        rows.insert(0, [KeyboardButton(text="📱 Приложение",
-                                       web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))])
     second = [KeyboardButton(text=PREMIUM_BTN), KeyboardButton(text=BTN_TUT)]
     if is_panel_admin(uid):
         second.append(KeyboardButton(text=ADMIN_BTN))
