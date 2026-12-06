@@ -39,7 +39,8 @@
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
 Необязательные запасные ИИ (выбираются в админ-панели → 🧠 ИИ-провайдер):
   GEMINI_API_KEY, OPENAI_API_KEY, SAMBANOVA_API_KEY, NVIDIA_API_KEY, CEREBRAS_API_KEY,
-  OPENROUTER_API_KEY, DEEPSEEK_API_KEY (+ *_MODEL при желании)
+  OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPUS_API_KEY (+ *_MODEL при желании)
+  Opus Proxy (opus.abhibots.com): OPUS_API_KEY, OPUS_API_URL, OPUS_MODEL
 """
 
 import asyncio
@@ -189,6 +190,12 @@ AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
 
 # Какие ИИ можно выбрать в админ-панели (все — в формате OpenAI). Показываются только те,
 # для которых задан ключ. "main" — твой текущий AI_API_URL/AI_API_KEY/AI_MODEL (по умолчанию Groq).
+# Opus Proxy (opus.abhibots.com) — Claude Opus через OpenAI-совместимый прокси. Ключ создаётся в кабинете
+# (раздел «API keys» → «Create key»). Точный адрес и имя модели смотри в разделе «Resources» кабинета
+# и при необходимости задай переменными OPUS_API_URL / OPUS_MODEL.
+OPUS_API_URL = os.getenv("OPUS_API_URL", "https://opus.abhibots.com/v1/chat/completions")
+OPUS_MODEL = os.getenv("OPUS_MODEL", "claude-opus-4-5")
+
 AI_PROVIDERS: dict[str, dict] = {
     "main": {"label": "⚡ " + os.getenv("AI_PROVIDER_LABEL", "Groq"), "env": "AI_API_KEY",
              "url": AI_API_URL, "key": AI_API_KEY, "model": AI_MODEL},
@@ -228,6 +235,10 @@ AI_PROVIDERS: dict[str, dict] = {
                   "url": "https://openrouter.ai/api/v1/chat/completions",
                   "key": os.getenv("OPENROUTER_API_KEY"),
                   "model": os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4-flash:free")}),
+    "opus": {"label": "🎼 Opus Proxy", "env": "OPUS_API_KEY",
+             "url": OPUS_API_URL,
+             "key": os.getenv("OPUS_API_KEY"),
+             "model": OPUS_MODEL},
 }
 AI_HISTORY = 20      # сколько последних сообщений даём ИИ как контекст
 
@@ -3256,6 +3267,8 @@ AI_SECTIONS: dict[str, dict] = {
              "Платная, но дешёвая и стабильная. Если нужен надёжный тон ответов."),
             ("openrouter", "openrouter/free", "Авто-бесплатная · OpenRouter",
              "OpenRouter сам выбирает любую бесплатную модель. Запасной вариант, качество плавает."),
+            ("opus", OPUS_MODEL, "Claude Opus · Opus Proxy",
+             "Самая умная в списке: живой русский, тонкий тон, понимает подтекст. Нужен ключ OPUS_API_KEY, лимит по тарифу прокси."),
         ]},
     "fast": {
         "title": "⚡ Самые быстрые", "scope": "global", "kind": "text",
@@ -3290,6 +3303,8 @@ AI_SECTIONS: dict[str, dict] = {
              "Держит очень большой контекст: для разбора длинных файлов. Может требовать платный тариф."),
             ("openai", "gpt-4.1", "GPT-4.1 · OpenAI",
              "Надёжна в коде и точно следует инструкциям. Платная."),
+            ("opus", OPUS_MODEL, "Claude Opus · Opus Proxy",
+             "Один из сильнейших для кода: большие файлы, рефакторинг, сложные баги. Нужен ключ OPUS_API_KEY."),
         ]},
     "think": {
         "title": "🤔 Сложные задачи", "scope": "global", "kind": "text",
@@ -3305,6 +3320,8 @@ AI_SECTIONS: dict[str, dict] = {
              "Рассуждающая модель OpenAI. Платная, сильна в математике и коде."),
             ("gemini", "gemini-pro-latest", "Gemini Pro · Google",
              "Умная, с рассуждением и большим контекстом. Может требовать платный тариф."),
+            ("opus", OPUS_MODEL, "Claude Opus · Opus Proxy",
+             "Сильна в логике, математике и разборе сложных багов. Нужен ключ OPUS_API_KEY."),
         ]},
     "img": {
         "title": "🎨 Картинки", "scope": "media", "kind": "media",
@@ -3388,6 +3405,7 @@ AI_SPECS: dict[str, tuple[int, int, str, str, str]] = {
     "DeepSeek R1 · OpenRouter (бесплатно)": (1, 3, "free", "то же рассуждение без оплаты", "очереди, лимиты, иногда обрыв ответа"),
     "Qwen3 32B · Groq": (2, 2, "free", "быстрое рассуждение для средних задач", "на очень сложном слабее R1"),
     "o4-mini · OpenAI": (2, 3, "paid", "точные расчёты и код с рассуждением", "платная, расходует много токенов"),
+    "Claude Opus · Opus Proxy": (2, 3, "paid", "сложный код, логика, живой русский и тонкий тон", "лимит по тарифу прокси; зависит от стабильности прокси"),
     # --- отдельные подписи, когда модель встречается в нескольких разделах (ключ «раздел|имя») ---
     "code|GPT-OSS 120B · Groq": (3, 3, "free", "скрипты, правки, объяснение кода", "на огромных проектах слабее специализированной Qwen3 Coder"),
     "think|Gemini Pro · Google": (1, 3, "paid", "сложные вопросы с большим контекстом", "медленная, может требовать платный тариф"),
