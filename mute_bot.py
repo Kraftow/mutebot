@@ -47,6 +47,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import hashlib
 import io
 import json
 import os
@@ -394,18 +395,36 @@ code_mode: set[int] = set()                             # чаты, где вк�
 owners: dict[str, int] = {}   # business_connection_id -> id владельца аккаунта
 
 
+# ---------- Надёжная запись файлов ----------
+def _atomic_dump(path: str, data, **kw) -> None:
+    """Пишет JSON через временный файл: если бот убьют посреди записи, старый файл останется целым."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, **kw)
+    os.replace(tmp, path)
+
+
+def _load_json_file(path: str, default):
+    """Читает JSON. Битый файл не теряем молча: откладываем в .bad и берём данные из копии в Telegram."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        with contextlib.suppress(OSError):
+            os.replace(path, f"{path}.bad")
+        print(f"⚠️ Файл {path} повреждён — отложен в {path}.bad, состояние восстановится из копии в Telegram")
+        return default
+
+
 # ---------- Хранилище мутов ----------
 def load_db() -> dict:
-    try:
-        with open(DB_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return _load_json_file(DB_FILE, {})
 
 
 def save_db() -> None:
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(muted, f)
+    _atomic_dump(DB_FILE, muted)
     with contextlib.suppress(Exception):
         schedule_usage_backup()
 
@@ -417,17 +436,14 @@ USERS_FILE = "users.json"
 
 
 def load_users() -> dict:
-    try:
-        with open(USERS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-            return {k: set(data.get(k, [])) for k in ("chat", "conn", "owners")}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"chat": set(), "conn": set(), "owners": set()}
+    data = _load_json_file(USERS_FILE, None)
+    if isinstance(data, dict):
+        return {k: set(data.get(k, [])) for k in ("chat", "conn", "owners")}
+    return {"chat": set(), "conn": set(), "owners": set()}
 
 
 def save_users() -> None:
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump({k: sorted(v) for k, v in known_users.items()}, f)
+    _atomic_dump(USERS_FILE, {k: sorted(v) for k, v in known_users.items()})
     with contextlib.suppress(Exception):
         schedule_usage_backup()
 
@@ -974,7 +990,7 @@ def cache_message(m: Message, own: bool = False) -> None:
     }
     while len(msg_cache) > CACHE_SIZE:
         msg_cache.popitem(last=False)
-    schedule_usage_backup()
+    schedule_usage_backup(slow=True)       # кэш меняется постоянно — копию шлём реже
 
 
 async def send_media(chat_id: int, kind: str, file_id: str, caption: str) -> None:
@@ -2054,16 +2070,11 @@ AUDIENCES = {"a": "всем", "c": "подключившим бота", "h": "п
 
 
 def _read_json(path: str, default):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
+    return _load_json_file(path, default)
 
 
 def _write_json(path: str, data) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    _atomic_dump(path, data, ensure_ascii=False)
     g = globals()      # эти данные тоже копируем в Telegram — на Render диск стирается при перезапуске
     if path in (g.get("RESTR_FILE"), g.get("INFO_FILE"), g.get("ADMINS_FILE"), "ex_admins.json", g.get("AFK_FILE")):
         with contextlib.suppress(Exception):
@@ -2346,21 +2357,52 @@ async def opus_view(viewer: int) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(inline_keyboard=kb)
 
 
-# Файл на диске Render пропадает при перезапуске, поэтому копию учёта токенов
-# храним в Telegram: закреплённый документ в личном чате главного админа с ботом.
-USAGE_BACKUP_DELAY = 20              # сек. после последнего запроса (чтобы не слать на каждый)
+# Файл на диске Render пропадает при перезапуске, поэтому состояние бота (подписки, настройки, админы,
+# учёт токенов, кэш сообщений) храним в Telegram: закреплённый документ bot_state.json
+# в личном чате главного админа с ботом. Как это устроено:
+#  • срочные изменения уходят через USAGE_BACKUP_DELAY сек, кэш сообщений — реже (USAGE_BACKUP_SLOW);
+#  • при остановке бота копия сохраняется сразу (shutdown-хук), а не по таймеру;
+#  • пока копия не прочитана, новую не пишем — иначе пустое состояние затрёт хорошую копию;
+#  • если состояние внезапно «похудело» в разы — копию не перезаписываем и зовём админа;
+#  • раз в сутки рядом кладётся архивная копия (последние BACKUP_ARCHIVES) — для ручного отката;
+#  • /backup — сохранить сейчас (/backup force — без проверок), /restore — ответом на файл копии.
+USAGE_BACKUP_DELAY = 20              # сек. после срочного изменения (подписка, настройки, админы)
+USAGE_BACKUP_SLOW = 300              # сек. после изменения только кэша сообщений
+BACKUP_MAX_BYTES = 15 * 1024 * 1024  # бот скачивает файлы до 20 МБ — держим запас
+BACKUP_ARCHIVES = 5
+BACKUP_ARCHIVE_EVERY = 86400
+BACKUP_NAMES = ("bot_state.json", "ai_usage.json")
+BACKUP_CAPTION = ("💾 Резервная копия бота: подписки, настройки, токены ИИ, кэш сообщений. "
+                  "Не удаляй и не закрепляй в этом чате другие сообщения — при перезапуске копию ищу по закрепу.")
 _usage_backup_msg: int | None = None
 _usage_backup_task: asyncio.Task | None = None
+_backup_due = 0.0                    # когда пора писать копию (время, не задержка)
+_backup_target: int | None = None    # чат, где нашлась копия при старте
+_restore_done = False                # копия прочитана (или её точно нет) — можно писать новую
+_restore_retry_task: asyncio.Task | None = None
+_last_hash = ""
+_last_weight = 0
+_shrink_alerted = False
+_archives: list[int] = []
+_last_archive = 0.0
+_backup_lock = asyncio.Lock()
+_STATE_KEYS = {"ai_usage", "ai_choice", "opus_usage", "premium", "known_users", "users_info", "restrictions",
+               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache"}
 
 
 def _backup_chat() -> int | None:
-    return min(ADMIN_IDS) if ADMIN_IDS else None
+    return _backup_target or (min(ADMIN_IDS) if ADMIN_IDS else None)
 
 
-def schedule_usage_backup() -> None:
-    global _usage_backup_task
-    if _backup_chat() is None or (_usage_backup_task and not _usage_backup_task.done()):
+def schedule_usage_backup(slow: bool = False) -> None:
+    global _usage_backup_task, _backup_due
+    if _backup_chat() is None:
         return
+    due = time.time() + (USAGE_BACKUP_SLOW if slow else USAGE_BACKUP_DELAY)
+    if _usage_backup_task and not _usage_backup_task.done():
+        _backup_due = min(_backup_due, due)      # срочное не ждёт медленного; идущая запись повторится сама
+        return
+    _backup_due = due
     try:
         _usage_backup_task = asyncio.get_running_loop().create_task(_usage_backup_later())
     except RuntimeError:
@@ -2368,112 +2410,344 @@ def schedule_usage_backup() -> None:
 
 
 async def _usage_backup_later() -> None:
-    await asyncio.sleep(USAGE_BACKUP_DELAY)
-    await backup_usage()
+    global _backup_due
+    while True:
+        while (left := _backup_due - time.time()) > 0:
+            await asyncio.sleep(min(left, 5))
+        _backup_due = float("inf")               # всё, что изменится дальше, назначит новый срок
+        await backup_usage()
+        if _backup_due == float("inf"):
+            return
 
 
-async def backup_usage() -> None:
-    global _usage_backup_msg
+async def _alert(text: str) -> None:
     chat = _backup_chat()
-    if chat is None:
-        return
+    if chat is not None:
+        with contextlib.suppress(Exception):
+            await bot.send_message(chat, text)
+
+
+def _is_blank(v) -> bool:
+    if isinstance(v, dict):
+        return all(_is_blank(x) for x in v.values())
+    return not v
+
+
+def _fill_missing(dst: dict, src: dict) -> None:
+    """Дополняет dst тем, чего в нём нет или что пусто. Живые данные не трогает."""
+    for k, v in src.items():
+        if k not in dst or _is_blank(dst[k]):
+            dst[k] = v
+        elif isinstance(dst[k], dict) and isinstance(v, dict):
+            _fill_missing(dst[k], v)
+
+
+def _weight() -> int:
+    """Грубый «размер» состояния: по нему отличаем нормальную копию от внезапно опустевшей."""
+    p = premium
+    return len(all_user_ids()) + len(p.get("subs") or {}) + len(p.get("payments") or [])
+
+
+def _build_state() -> str:
+    cache = [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]
     state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage, "premium": premium,
              "known_users": {k: sorted(v) for k, v in known_users.items()}, "users_info": users_info,
              "restrictions": restrictions, "sub_admins": sub_admins, "ex_admins": sorted(ex_admins),
-             "afk": afk, "muted": muted,
-             "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
-    raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
-    doc = BufferedInputFile(raw, "bot_state.json")
-    try:
-        if _usage_backup_msg:
-            try:
-                await bot.edit_message_media(
-                    InputMediaDocument(media=doc), chat_id=chat, message_id=_usage_backup_msg)
+             "afk": afk, "muted": muted, "code_mode": sorted(code_mode), "msg_cache": cache}
+    body = json.dumps(state, ensure_ascii=False)
+    while len(body.encode("utf-8")) > BACKUP_MAX_BYTES and cache:    # слишком большой файл не скачать при старте
+        del cache[: max(1, len(cache) // 5)]                          # режем самые старые сообщения кэша
+        body = json.dumps(state, ensure_ascii=False)
+    return body
+
+
+def _with_meta(body: str) -> bytes:
+    meta = {"v": 2, "saved_at": int(time.time()), "archives": _archives, "last_archive": _last_archive}
+    return (body[:-1] + ',"_meta":' + json.dumps(meta) + "}").encode("utf-8")
+
+
+async def _upload_live(chat: int, raw: bytes) -> None:
+    global _usage_backup_msg
+    if _usage_backup_msg:
+        try:
+            await bot.edit_message_media(
+                InputMediaDocument(media=BufferedInputFile(raw, "bot_state.json")),
+                chat_id=chat, message_id=_usage_backup_msg)
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
                 return
-            except TelegramBadRequest as e:
-                if "not modified" in str(e).lower():
-                    return
-                _usage_backup_msg = None   # сообщение удалено — создадим заново
-        sent = await bot.send_document(
-            chat, BufferedInputFile(raw, "bot_state.json"),
-            caption="💾 Резервная копия бота: токены ИИ и кэш сообщений (не удаляй, закреплено)",
-            disable_notification=True)
-        _usage_backup_msg = sent.message_id
-        await bot.pin_chat_message(chat, sent.message_id, disable_notification=True)
-    except Exception as e:
-        print("Не удалось сохранить копию токенов:", e)
+            _usage_backup_msg = None   # сообщение удалено — создадим заново
+    sent = await bot.send_document(chat, BufferedInputFile(raw, "bot_state.json"),
+                                   caption=BACKUP_CAPTION, disable_notification=True)
+    _usage_backup_msg = sent.message_id
+    await bot.pin_chat_message(chat, sent.message_id, disable_notification=True)
+
+
+async def _send_archive(chat: int, body: str) -> None:
+    global _last_archive
+    day = datetime.now(ADMIN_TZ).strftime("%Y-%m-%d")
+    sent = await bot.send_document(
+        chat, BufferedInputFile(_with_meta(body), f"bot_state_{day}.json"),
+        caption=f"🗄 Архивная копия за {day}. Для отката: ответь на этот файл командой /restore",
+        disable_notification=True)
+    _archives.append(sent.message_id)
+    _last_archive = time.time()
+    while len(_archives) > BACKUP_ARCHIVES:
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat, _archives[0])
+        _archives.pop(0)
+
+
+async def backup_usage(force: bool = False) -> str:
+    """Сохраняет состояние в Telegram. Возвращает короткий итог (его показывает /backup)."""
+    global _last_hash, _last_weight, _shrink_alerted
+    chat = _backup_chat()
+    if chat is None:
+        return "⚠️ Не заданы ADMIN_IDS — копии некуда сохранять"
+    if not _restore_done and not force:
+        return "⏳ Старая копия ещё не прочитана — новую не пишу, чтобы не затереть её (см. сообщение бота)"
+    async with _backup_lock:
+        weight = _weight()
+        if not force and _last_weight >= 10 and weight * 2 < _last_weight:
+            if not _shrink_alerted:
+                _shrink_alerted = True
+                await _alert(f"⚠️ Состояние бота резко уменьшилось: было ~{_last_weight}, стало {weight} "
+                             "(пользователи и подписки). Копию в Telegram НЕ перезаписываю. Если так и задумано — "
+                             "/backup force. Если нет — ответь /restore на файл копии.")
+            return "⛔ Состояние резко уменьшилось — копию не перезаписываю (/backup force, если так и надо)"
+        _shrink_alerted = False
+        body = _build_state()
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if digest == _last_hash and not force:
+            return "✅ Без изменений — копия актуальна"
+        try:
+            if time.time() - _last_archive >= BACKUP_ARCHIVE_EVERY:
+                try:
+                    await _send_archive(chat, body)
+                except Exception as e:
+                    print("Не удалось сохранить архивную копию:", e)
+            raw = _with_meta(body)
+            await _upload_live(chat, raw)
+        except Exception as e:
+            print("Не удалось сохранить копию:", e)
+            schedule_usage_backup(slow=True)       # попробуем ещё раз позже
+            return f"⚠️ Копия не сохранилась: {e}"[:300]
+        _last_hash, _last_weight = digest, weight
+        return f"✅ Копия сохранена: {len(raw) // 1024} КБ, пользователей {len(all_user_ids())}"
+
+
+def _apply_state(data: dict, overwrite: bool = False) -> list[str]:
+    """Кладёт данные из копии в память и на диск. По умолчанию только дополняет недостающее
+    (на пустом диске это полное восстановление); overwrite=True — заменяет всё (ручной /restore)."""
+    global _archives, _last_archive
+    if not (_STATE_KEYS & set(data)):                          # старый формат: файл целиком — только токены
+        data = {"ai_usage": data}
+    done: list[str] = []
+
+    def fill(name: str, store: dict, path: str) -> None:
+        new = data.get(name)
+        if not isinstance(new, dict) or _is_blank(new):
+            return
+        before = json.dumps(store, sort_keys=True, default=str)
+        if overwrite:
+            store.clear()
+            store.update(new)
+        else:
+            _fill_missing(store, new)
+        if json.dumps(store, sort_keys=True, default=str) != before:
+            _atomic_dump(path, store, ensure_ascii=False)
+            done.append(name)
+
+    fill("ai_usage", ai_usage, AI_USAGE_FILE)
+    fill("premium", premium, PREMIUM_FILE)
+    if "premium" in done:
+        apply_premium_settings()
+    fill("opus_usage", opus_usage, OPUS_USAGE_FILE)
+    fill("ai_choice", ai_choice, AI_CHOICE_FILE)
+    fill("users_info", users_info, INFO_FILE)
+    fill("restrictions", restrictions, RESTR_FILE)
+    fill("sub_admins", sub_admins, ADMINS_FILE)
+    fill("afk", afk, AFK_FILE)
+    fill("muted", muted, DB_FILE)
+    ku = data.get("known_users")
+    if isinstance(ku, dict):                     # пользователи не удаляются — просто добавляем недостающих
+        before = len(all_user_ids())
+        for k in ("chat", "conn", "owners"):
+            known_users[k].update(int(x) for x in ku.get(k, []))
+        if len(all_user_ids()) != before:
+            _atomic_dump(USERS_FILE, {k: sorted(v) for k, v in known_users.items()})
+            done.append("known_users")
+    n0 = len(ex_admins)
+    if isinstance(data.get("ex_admins"), list):
+        ex_admins.update(int(x) for x in data["ex_admins"])
+    for k in sub_admins:
+        if k.lstrip("-").isdigit():
+            ex_admins.add(int(k))
+    if len(ex_admins) != n0:
+        _atomic_dump("ex_admins.json", sorted(ex_admins))
+        done.append("ex_admins")
+    if isinstance(data.get("code_mode"), list):
+        code_mode.update(int(x) for x in data["code_mode"])
+    if isinstance(data.get("msg_cache"), list):
+        if overwrite:
+            msg_cache.clear()
+        n1 = len(msg_cache)
+        for conn, chat_id, mid, v in data["msg_cache"]:
+            msg_cache.setdefault((conn, chat_id, mid), v)
+        while len(msg_cache) > CACHE_SIZE:
+            msg_cache.popitem(last=False)
+        if len(msg_cache) != n1:
+            done.append(f"msg_cache({len(msg_cache)})")
+    meta = data.get("_meta")
+    if isinstance(meta, dict):
+        _archives = [int(x) for x in meta.get("archives", [])]
+        _last_archive = float(meta.get("last_archive") or 0)
+    return done
+
+
+def _ts(x) -> float:
+    return x.timestamp() if hasattr(x, "timestamp") else float(x or 0)
+
+
+async def _find_backup() -> tuple[int, int, str] | None:
+    """Новейшая закреплённая копия среди чатов админов: (чат, id сообщения, file_id).
+    Сетевые сбои пробрасываем наружу (это повод повторить); «чат не найден» — значит копии там нет."""
+    from aiogram.exceptions import TelegramForbiddenError
+    best = None
+    for chat in sorted(ADMIN_IDS):
+        try:
+            pinned = (await bot.get_chat(chat)).pinned_message
+        except (TelegramBadRequest, TelegramForbiddenError):
+            continue
+        if not pinned or not pinned.document or pinned.document.file_name not in BACKUP_NAMES:
+            continue
+        stamp = _ts(pinned.edit_date or pinned.date)
+        if best is None or stamp > best[0]:
+            best = (stamp, chat, pinned.message_id, pinned.document.file_id)
+    return best[1:] if best else None
+
+
+async def _restore_once() -> str:
+    """'ok' — копия применена, 'none' — копии нет, 'corrupt' — копия есть, но не читается."""
+    global _usage_backup_msg, _backup_target, _last_weight, _last_hash
+    found = await _find_backup()
+    if not found:
+        return "none"
+    chat, mid, file_id = found
+    buf = io.BytesIO()
+    await bot.download(file_id, destination=buf)
+    try:
+        data = json.loads(buf.getvalue().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("не словарь")
+    except (ValueError, UnicodeDecodeError):
+        return "corrupt"
+    done = _apply_state(data)
+    _usage_backup_msg, _backup_target = mid, chat
+    _last_weight, _last_hash = _weight(), ""
+    print("Восстановлено из Telegram:", ", ".join(done) or "ничего нового (диск уже актуален)")
+    return "ok"
+
+
+async def _restore_retry() -> None:
+    """Telegram не ответил при старте: пробуем раз в минуту, новую копию пока не пишем."""
+    global _restore_done
+    while not _restore_done:
+        await asyncio.sleep(60)
+        try:
+            res = await _restore_once()
+        except Exception as e:
+            print("Повторное чтение копии не удалось:", e)
+            continue
+        if res in ("ok", "none"):
+            _restore_done = True
+            await _alert("✅ Резервная копия прочитана, запись копий включена.")
+        else:
+            await _alert("⚠️ Закреплённая копия повреждена. Ответь командой /restore на файл bot_state.json "
+                         "(архивная копия лежит в этом чате).")
+            return
 
 
 async def restore_usage() -> None:
-    """При старте: если файл пропал (перезапуск на Render) — берём копию из закрепа."""
-    global _usage_backup_msg
-    chat = _backup_chat()
-    if chat is None:
+    """При старте: если файлы пропали (перезапуск на Render) — берём копию из закрепа."""
+    global _restore_done, _restore_retry_task
+    if _backup_chat() is None:
+        _restore_done = True        # без ADMIN_IDS копии не делаются
+        return
+    res = "error"
+    for attempt in range(4):
+        try:
+            res = await _restore_once()
+            break
+        except Exception as e:
+            print(f"Не удалось прочитать копию (попытка {attempt + 1}/4):", e)
+            await asyncio.sleep(2 ** attempt)
+    if res in ("ok", "none"):
+        _restore_done = True
+        if res == "none":
+            print("Копия в Telegram не найдена")
+            if _weight() == 0:
+                await _alert("ℹ️ Копия состояния не найдена, начинаю с чистого листа. Если это не первый запуск: "
+                             "найди в этом чате файл bot_state.json и ответь на него командой /restore.")
+        return
+    _restore_done = False
+    if res == "corrupt":
+        await _alert("⚠️ Закреплённая копия повреждена, новые копии не пишу. Ответь командой /restore "
+                     "на файл bot_state.json (архивные копии лежат в этом чате).")
+        return
+    await _alert("⚠️ Не удалось прочитать резервную копию при старте. Новые копии не пишу, чтобы не затереть "
+                 "старую. Бот работает, проверяю каждую минуту.")
+    if not _restore_retry_task or _restore_retry_task.done():
+        _restore_retry_task = asyncio.get_running_loop().create_task(_restore_retry())
+
+
+async def flush_backup_on_shutdown(*_, **__) -> None:
+    """Остановка/деплой: сохраняем копию сразу, не дожидаясь таймера."""
+    if _usage_backup_task and not _usage_backup_task.done():
+        _usage_backup_task.cancel()
+    if _backup_chat() is None or not _restore_done:
+        return
+    with contextlib.suppress(Exception):
+        print("Копия при остановке:", await asyncio.wait_for(backup_usage(), 15))
+
+
+dp.shutdown.register(flush_backup_on_shutdown)
+
+
+@dp.message(Command("backup"), F.chat.type == "private")
+async def on_backup_cmd(m: Message, command: CommandObject) -> None:
+    if not m.from_user or not is_main(m.from_user.id):
+        return
+    force = (command.args or "").strip().lower() == "force"
+    await m.answer(await backup_usage(force=force))
+
+
+@dp.message(Command("restore"), F.chat.type == "private")
+async def on_restore_cmd(m: Message) -> None:
+    global _restore_done, _last_hash
+    if not m.from_user or not is_main(m.from_user.id):
+        return
+    doc = m.reply_to_message.document if m.reply_to_message else None
+    if not doc or not (doc.file_name or "").endswith(".json"):
+        await m.answer("Ответь этой командой на файл копии (bot_state.json или архивный bot_state_ДАТА.json).")
+        return
+    if (doc.file_size or 0) > 19 * 1024 * 1024:
+        await m.answer("⚠️ Файл больше 19 МБ — бот не сможет его скачать.")
         return
     try:
-        pinned = (await bot.get_chat(chat)).pinned_message
-        if (not pinned or not pinned.document
-                or pinned.document.file_name not in ("bot_state.json", "ai_usage.json")):
-            return
-        _usage_backup_msg = pinned.message_id
         buf = io.BytesIO()
-        await bot.download(pinned.document.file_id, destination=buf)
+        await bot.download(doc.file_id, destination=buf)
         data = json.loads(buf.getvalue().decode("utf-8"))
-        if not isinstance(data, dict):
-            return
-        if "ai_usage" not in data and "msg_cache" not in data:   # старый формат: только токены
-            data = {"ai_usage": data}
-        if not ai_usage and isinstance(data.get("ai_usage"), dict):   # файл на диске жив — не трогаем
-            ai_usage.update(data["ai_usage"])
-            _write_json(AI_USAGE_FILE, ai_usage)
-            print("Учёт токенов восстановлен из Telegram")
-        if not premium and isinstance(data.get("premium"), dict):
-            premium.update(data["premium"])
-            _write_json(PREMIUM_FILE, premium)
-            apply_premium_settings()
-            print("Подписки Premium восстановлены из Telegram")
-        if not opus_usage and isinstance(data.get("opus_usage"), dict):
-            opus_usage.update(data["opus_usage"])
-            _write_json(OPUS_USAGE_FILE, opus_usage)
-            print("Учёт токенов Claude восстановлен из Telegram")
-        if not ai_choice and isinstance(data.get("ai_choice"), dict):
-            ai_choice.update(data["ai_choice"])
-            _write_json(AI_CHOICE_FILE, ai_choice)
-            print("Выбор ИИ восстановлен из Telegram:", ai_choice.get("id"))
-        ku = data.get("known_users")
-        if isinstance(ku, dict):                     # пользователи не удаляются — просто добавляем недостающих
-            before = len(all_user_ids())
-            for k in ("chat", "conn", "owners"):
-                known_users[k].update(int(x) for x in ku.get(k, []))
-            if len(all_user_ids()) != before:
-                save_users()
-                print("Список пользователей восстановлен из Telegram:", len(all_user_ids()))
-        ui = data.get("users_info")
-        if isinstance(ui, dict):
-            miss = {k: v for k, v in ui.items() if k not in users_info}
-            if miss:
-                users_info.update(miss)
-                with open(INFO_FILE, "w", encoding="utf-8") as f:
-                    json.dump(users_info, f, ensure_ascii=False)
-        for name, store, fname in (("restrictions", restrictions, RESTR_FILE),
-                                   ("sub_admins", sub_admins, ADMINS_FILE), ("afk", afk, AFK_FILE),
-                                   ("muted", muted, DB_FILE)):
-            if not store and isinstance(data.get(name), dict) and data[name]:
-                store.update(data[name])
-                with open(fname, "w", encoding="utf-8") as f:
-                    json.dump(store, f, ensure_ascii=False)
-                print("Восстановлено из Telegram:", name)
-        if not ex_admins and isinstance(data.get("ex_admins"), list):
-            ex_admins.update(int(x) for x in data["ex_admins"])
-        for _k in sub_admins:
-            if _k.isdigit():
-                ex_admins.add(int(_k))
-        if not msg_cache:
-            for conn, chat_id, mid, v in data.get("msg_cache", []):
-                msg_cache[(conn, chat_id, mid)] = v
-            print("Кэш сообщений восстановлен из Telegram:", len(msg_cache))
+        if not isinstance(data, dict) or not ({"premium", "ai_usage", "known_users"} & set(data)):
+            raise ValueError("не копия бота")
     except Exception as e:
-        print("Не удалось восстановить токены:", e)
+        await m.answer(f"⚠️ Это не похоже на копию бота: {e}"[:300])
+        return
+    done = _apply_state(data, overwrite=True)
+    _restore_done, _last_hash = True, ""
+    await m.answer("✅ Состояние заменено данными из файла: " + (", ".join(done) or "ничего не изменилось")
+                   + "\n" + await backup_usage(force=True))
 
 
 async def tokens_view(offset: int = 0) -> tuple[str, InlineKeyboardMarkup]:

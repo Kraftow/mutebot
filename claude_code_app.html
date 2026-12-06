@@ -29,7 +29,7 @@ header h1{white-space:nowrap;font-size:15px;margin:0;font-weight:650;letter-spac
 .lg{font:11px var(--mono);color:var(--mu)}
 .fh button{font-size:12px;color:var(--gold);padding:4px 8px;border-radius:7px;border:1px solid var(--ln)}
 .fh button:active{background:var(--ln)}
-pre{margin:0;padding:10px 12px;max-height:280px;overflow:auto;font:12.5px/1.55 var(--mono);color:#d8d4ea;tab-size:2}
+pre{margin:0;padding:10px 12px;max-height:280px;overflow:auto;font:12.5px/1.55 var(--mono);color:var(--code,#d8d4ea);tab-size:2}
 .work{display:flex;flex-direction:column;gap:4px;padding-left:14px;border-left:2px solid var(--ln);margin:8px 0;font:13px var(--mono);color:var(--mu)}
 .work b{color:var(--gold);font-weight:500;animation:p 1.1s infinite}
 .work .d{color:var(--ok)}
@@ -106,7 +106,7 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .ac{font:12px var(--mono);border:1px solid var(--ln);border-radius:20px;padding:4px 10px;background:var(--bg2);color:var(--tx)}.ac b{padding-left:4px;color:var(--mu)}
 .fl{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}.chip,#bs,.sr{cursor:pointer}.sr span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:10px}
 .tab{font-size:12.5px;padding:8px 2px;white-space:nowrap}.tabs{gap:4px;padding:8px 10px}
-.hc{color:#6f6b88;font-style:italic}.hs{color:#86d9a8}.hn{color:#f2a37a}.hk{color:#b4a7ff}.hf{color:#7cc7ff}.ht{color:#ff8fa3}
+.hc{color:var(--hc,#6f6b88);font-style:italic}.hs{color:var(--hs,#86d9a8)}.hn{color:var(--hn,#f2a37a)}.hk{color:var(--hk,#b4a7ff)}.hf{color:var(--hf,#7cc7ff)}.ht{color:var(--ht,#ff8fa3)}
 #st{overflow-y:auto;padding:16px 14px 30px;display:none}#st.v{display:block!important}
 .sq{width:100%;padding:11px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--bg2);color:var(--tx);font:15px var(--sans);outline:0;margin-bottom:12px}.sq:focus{border-color:var(--gold)}
 .ct{color:var(--vio);font-size:12px;margin-top:3px}
@@ -117,15 +117,35 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mu);margin-right:7px}.dot.on{background:var(--ok)}
 .xb{padding:2px 8px;border-radius:7px;border:1px solid var(--ln);color:var(--err);font-size:12px;font-weight:500;cursor:pointer}
 .danger{border-color:#ff7a8a55;color:var(--err)}
+:root[data-th=light]{--bg:#f6f5fa;--bg2:#ffffff;--ln:#dcd8e8;--tx:#1d1b2a;--mu:#6b6782;--gold:#b9741c;--vio:#6a58e6;--ok:#198a5f;--err:#d33a4f;--code:#2b2840;--hc:#8a8aa3;--hs:#13804f;--hn:#c2570f;--hk:#6a3fd1;--hf:#1565c0;--ht:#c2185b;color-scheme:light}
+:root[data-th=light] #drawer{background:#0006}
+:root[data-th=light] .file{border-left-color:var(--gold)}
+.out{margin:8px 0;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--ln);font:12.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;max-height:45vh;overflow:auto}.out.er{color:var(--err)}
+.rf{display:block;width:100%;height:55vh;border:1px solid var(--ln);border-radius:10px;background:#fff}
+.fh .rn{color:var(--ok);border-color:var(--ok)}
+/* --- удалённая среда --- */
+#env{overflow-y:auto;padding:14px 14px 30px;display:none}#env.v{display:block!important}
+.es{font:12.5px var(--mono);color:var(--mu);margin-bottom:6px}.es b{color:var(--ok)}.es .er{color:var(--err)}
+.eh{display:flex;align-items:center;justify-content:space-between;margin:18px 0 8px;font-size:13px;color:var(--mu);font-weight:650;text-transform:uppercase;letter-spacing:.6px}
+.eo{max-height:46vh;min-height:90px;overflow:auto;white-space:pre-wrap;word-break:break-all;background:#08070d;border:1px solid var(--ln);border-radius:12px;padding:10px 12px;font:12.5px/1.5 var(--mono);color:#d8d4ea}
+.erow{display:flex;gap:8px;margin-top:8px}.erow input,.eed,.enm{flex:1;min-width:0;padding:10px 12px;border-radius:11px;border:1px solid var(--ln);background:var(--bg2);color:var(--tx);font:14px var(--mono);outline:0}
+.erow input:focus,.eed:focus,.enm:focus{border-color:var(--gold)}
+.ebtn{padding:9px 14px;border-radius:11px;border:1px solid var(--ln);font-weight:650;color:var(--gold)}.ebtn:active{background:var(--ln)}
+.ebtn.go{background:var(--gold);border-color:var(--gold);color:#2a1a00}.ebtn.stop{background:var(--err);border-color:var(--err);color:#2a0008}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.chips button{font:12px var(--mono);padding:5px 10px;border-radius:20px;border:1px solid var(--ln);color:var(--mu)}
+.chips button:active{background:var(--ln)}
+.eed{display:block;width:100%;height:42vh;margin:6px 0 10px;resize:none;white-space:pre;overflow:auto;font-size:12.5px;line-height:1.5}.enm{display:block;width:100%;margin:6px 0}
+#efl .fi{background:none;text-align:left}#efl button.fi:active{background:var(--ln)}
+.eg{width:100%;margin-top:22px;padding:10px;border-radius:11px;border:1px solid var(--ln);color:var(--err);font-weight:600}
 </style></head><body>
 <header><div class="logo">&gt;_</div><h1 id="bs">Claude Code ▾</h1><span class="chip" id="model">…</span><span class="sp"></span>
 <button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
-<div class="tabs"><button class="tab on" data-t="guide">Команды</button><button class="tab" data-t="code">Claude Code</button><button class="tab" data-t="me">Профиль</button><button class="tab" data-t="st">Настройки</button></div>
+<div class="tabs"><button class="tab on" data-t="guide">Команды</button><button class="tab" data-t="code">Claude Code</button><button class="tab" data-t="me">Профиль</button><button class="tab" data-t="st">Настройки</button><button class="tab" data-t="env" style="display:none">Среда</button></div>
 <main><div id="code"><div id="feed"></div>
 <div id="bar"><div id="att"></div><div class="box"><button class="clip" id="cl" title="Прикрепить файл">📎</button><input type="file" id="fi" multiple hidden accept=".py,.js,.ts,.tsx,.jsx,.json,.html,.css,.java,.kt,.c,.cpp,.h,.cs,.go,.rs,.php,.rb,.sh,.sql,.md,.txt,.yml,.yaml,.toml,.xml,.ini,.csv"><textarea id="in" rows="1" placeholder="Опиши задачу или вставь код…"></textarea><button id="go">↑</button></div></div>
 <div id="lock"><div class="logo" style="width:54px;height:54px;font-size:26px;border-radius:16px">&gt;_</div><h2>Claude Code — для Premium</h2>
 <p>Пиши код, правь баги и получай готовые файлы прямо в чат. Оформи подписку во вкладке «Профиль».</p><button class="big" id="buy">Оформить Premium</button></div>
-</div><div id="guide"></div><div id="me"></div><div id="st"></div></main>
+</div><div id="guide"></div><div id="me"></div><div id="st"></div><div id="env"></div></main>
 <div id="drawer"><div id="sheet"></div></div>
 <div id="toast"></div>
 <script>
@@ -144,7 +164,7 @@ async function api(p,b){
   if(DEMO)return demo(p,b);
   const r=await fetch('/api/cc/'+p,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(b||{})});
   return r.json()}
-function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
+function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
  {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
 function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+(EXT[l.toLowerCase()]||l):'')}
 function fmt(t){
@@ -154,7 +174,7 @@ function fmt(t){
       if(b){if(!ul){h+='<ul>';ul=true}h+='<li>'+b[1]+'</li>'}else{if(ul){h+='</ul>';ul=false}if(x.trim())h+='<p>'+x+'</p>'}}
     return h+(ul?'</ul>':'')};
   while((m=re.exec(t))){out+=txt(t.slice(last,m.index));const code=m[2].replace(/\n$/,'');CODES.push(code);const id=CODES.length-1,name=fname(m[1],code,++n);
-    out+=`<div class=file><div class=fh><span class=fn>${esc(name)}</span><span class=lg>${m[1]||'txt'}</span><button data-c=${id} data-n="${esc(name)}" data-a=cp>Копировать</button><button data-c=${id} data-n="${esc(name)}" data-a=sd>В чат</button></div><pre>${hl(code,m[1],name)}</pre></div>`;
+    out+=`<div class=file><div class=fh><span class=fn>${esc(name)}</span><span class=lg>${m[1]||'txt'}</span>${canRun(m[1],name)?`<button class=rn data-c=${id} data-n="${esc(name)}" data-l="${esc(m[1])}" data-a=run>▶</button>`:''}<button data-c=${id} data-n="${esc(name)}" data-a=cp>Копировать</button><button data-c=${id} data-n="${esc(name)}" data-a=sd>В чат</button>${ENVON?`<button data-c=${id} data-n="${esc(name)}" data-a=env>В среду</button>`:''}</div><pre>${hl(code,m[1],name)}</pre></div>`;
     last=re.lastIndex;if(m[0]==='')re.lastIndex++}
   return out+txt(t.slice(last))}
 function render(){
@@ -190,6 +210,8 @@ $('#in').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKe
 $('#feed').addEventListener('click',async e=>{
   const x=e.target.closest('[data-p]');if(x){$('#in').value=x.dataset.p;fit();$('#in').focus();return}
   const b=e.target.closest('button[data-a]');if(!b)return;const code=CODES[b.dataset.c];hap();
+  if(b.dataset.a==='run')return runCode(code,b.dataset.n,b.dataset.l);
+  if(b.dataset.a==='env')return toEnv(b.dataset.n,code);
   if(b.dataset.a==='cp'){try{await navigator.clipboard.writeText(code)}catch(_){const t=document.createElement('textarea');t.value=code;document.body.append(t);t.select();document.execCommand('copy');t.remove()}toast('Скопировано')}
   else{const d=await api('send',{name:b.dataset.n,code});toast(d.ok?'Файл отправлен в чат с ботом':d.error||'Не удалось отправить')}});
 $('#bn').onclick=()=>{if(!M.length)return toast('Эта сессия уже пустая');newS();save();render();toast('Новая сессия')};
@@ -238,7 +260,7 @@ function guide(){
   g.innerHTML=`<input class=sq id=q placeholder="Поиск по командам…" autocomplete=off><div id=gres></div><div id=gmain><div class=gh><h2>Всё, что умеет бот</h2><p>Выбери раздел: покажу команды и как ими пользоваться.</p></div>
   <button class=promo data-go><b>Claude Code</b><small>Код, баги и готовые файлы прямо в Telegram · Premium</small></button>
   <div class=grid>${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`}
-function show(v){['code','guide','me','st'].forEach(k=>$('#'+k).classList.toggle('v',k===v));if(v==='me')me();if(v==='st'){SSUB='main';UU=null;st()}
+function show(v){['code','guide','me','st','env'].forEach(k=>$('#'+k).classList.toggle('v',k===v));if(v==='me')me();if(v==='env')envOpen();if(v==='st'){SSUB='main';UU=null;st()}
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.t===v));
   $('#bf').style.visibility=$('#bn').style.visibility=v==='code'?'visible':'hidden';if(v==='code')$('#feed').scrollTop=1e9}
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{hap();show(t.dataset.t)});
@@ -275,6 +297,42 @@ $('#me').addEventListener('click',async e=>{
   if(k){try{await navigator.clipboard.writeText(k.dataset.k)}catch(_){}toast('Скопировано')}
   if(s){const u='https://t.me/share/url?url='+encodeURIComponent(s.dataset.sh)+'&text='+encodeURIComponent('Бот с ИИ, Claude Code и командами для чатов');tg?tg.openTelegramLink(u):window.open(u)}});
 
+/* ===== 5. запуск кода ===== */
+let RUN={};
+function runKind(l,n){
+  const k=(l||'').toLowerCase(),e=(((n||'').match(/\.(\w+)$/)||[])[1]||'').toLowerCase();
+  if(k==='html'||k==='htm'||e==='html'||e==='htm')return 'html';
+  if(/^(js|javascript|mjs)$/.test(k)||(!k&&/^(js|mjs)$/.test(e))||/^(js|mjs)$/.test(e))return 'js';
+  if(/^(py|python)$/.test(k)||e==='py')return 'py';
+  if(k==='php'||e==='php')return 'php';
+  return ''}
+function canRun(l,n){const k=runKind(l,n);return k==='html'||k==='js'}
+const outHtml=(o,e)=>(o||e?(o?`<pre class=out>${esc(o)}</pre>`:'')+(e?`<pre class="out er">${esc(e)}</pre>`:''):'<p class=note>(нет вывода)</p>');
+async function runCode(code,name,lang){
+  const k=runKind(lang,name);$('#sheet').innerHTML=`<h3>▶ ${esc(name)}</h3><div id=rb></div>`;$('#drawer').classList.add('on');const rb=$('#rb');
+  if(k==='html'){const f=document.createElement('iframe');f.className='rf';f.setAttribute('sandbox','allow-scripts');f.srcdoc=code;rb.append(f);
+    rb.insertAdjacentHTML('beforeend','<p class=note>Страница работает в изолированной рамке — она не видит приложение и бота.</p>');return}
+  if(k==='js')return runJs(code,rb);
+  rb.innerHTML='<p class=note>Этот язык не запускается: доступны только HTML, CSS и JS.</p>'}
+function runJs(code,rb){
+  const src="const f=a=>a.map(x=>{try{return typeof x==='string'?x:(JSON.stringify(x,null,1)??String(x))}catch(e){return String(x)}}).join(' ');"
+   +"self.console={log:(...a)=>postMessage({t:'o',v:f(a)}),info:(...a)=>postMessage({t:'o',v:f(a)}),warn:(...a)=>postMessage({t:'o',v:'⚠ '+f(a)}),error:(...a)=>postMessage({t:'e',v:f(a)})};"
+   +"onmessage=async e=>{try{const AF=Object.getPrototypeOf(async function(){}).constructor;await new AF(e.data)()}catch(x){postMessage({t:'e',v:String(x&&x.stack||x)})}postMessage({t:'d'})};";
+  let o='',er='',w,done=false;
+  const draw=(note)=>{rb.innerHTML=outHtml(o.slice(0,20000),er.slice(0,20000))+(note?`<p class=note>${note}</p>`:'')};
+  const stop=n=>{if(done)return;done=true;try{w.terminate()}catch(_){}draw(n)};
+  try{w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})))}catch(_){rb.innerHTML='<p class=note>Запуск JS здесь недоступен.</p>';return}
+  w.onmessage=e=>{const m=e.data;if(m.t==='o')o+=m.v+'\n';else if(m.t==='e')er+=m.v+'\n';else if(m.t==='d'){setTimeout(()=>stop('готово · JS в браузере, без доступа к DOM'),1200);return}if(!done)draw('выполняется…')};
+  w.onerror=e=>{er+=(e.message||'ошибка')+'\n';stop('ошибка')};
+  setTimeout(()=>stop('⏱ остановлено: больше 10 секунд'),10000);
+  draw('выполняется…');w.postMessage(code)}
+/* ===== тема ===== */
+let TH='auto';try{TH=localStorage.getItem('cc_th')||'auto'}catch(_){}
+function applyTh(){
+  const light=TH==='light'||(TH==='auto'&&(tg&&tg.initData?tg.colorScheme==='light':matchMedia('(prefers-color-scheme: light)').matches));
+  document.documentElement.dataset.th=light?'light':'dark';const c=light?'#f6f5fa':'#0d0c13';
+  try{tg.setHeaderColor(c);tg.setBackgroundColor(c)}catch(e){}}
+applyTh();try{tg.onEvent('themeChanged',applyTh)}catch(e){}
 /* ===== 4. подсветка синтаксиса ===== */
 const EXT={python:'py',javascript:'js',typescript:'ts',bash:'sh',shell:'sh',zsh:'sh',kotlin:'kt',rust:'rs',csharp:'cs','c++':'cpp',markdown:'md',yml:'yaml',text:'txt',plaintext:'txt'};
 const KWS={
@@ -362,6 +420,7 @@ async function st(){
 function drawSt(){
   const d=S,a=d.afk,lock='<p class=note style="margin:0">Доступно с Premium. Оформить можно во вкладке «Профиль».</p>';
   let h='<div class=gh><h2>Настройки</h2><p>АФК, мост и характер ИИ — без команд.</p></div>';
+  h+=`<h3 class=sh>🎨 Тема</h3><div class=box2><div class=seg style="margin:0">${[['auto','Как в Telegram'],['dark','Тёмная'],['light','Светлая']].map(x=>`<button data-th=${x[0]} class="${TH===x[0]?'on':''}">${x[1]}</button>`).join('')}</div></div>`;
   h+=`<h3 class=sh><span class="dot${a.on?' on':''}"></span>АФК-автоответчик</h3><div class=box2>`;
   if(!d.connected)h+='<p class=note style="margin:0">Бот не подключён к твоему аккаунту. Как подключить — вкладка «Команды», раздел «Подключение».</p>';
   else h+=`<p style="margin:0 0 4px">${a.on?'Включён с '+esc(a.since)+' · режим: '+(a.mode==='ai'?'ИИ':'текст'):'Выключен'}</p>
@@ -384,6 +443,8 @@ $('#st').addEventListener('click',async e=>{
   const g=k=>e.target.closest('['+k+']');hap();
   if(g('data-sb')){SSUB='main';UU=null;return st()}
   if(g('data-adm')){SSUB='admin';return st()}
+  const th=g('data-th');
+  if(th){TH=th.dataset.th;try{localStorage.setItem('cc_th',TH)}catch(_){}applyTh();document.querySelectorAll('[data-th]').forEach(b=>b.classList.toggle('on',b===th));return}
   const am=g('data-am');
   if(am){AM=am.dataset.am;document.querySelectorAll('[data-am]').forEach(b=>b.classList.toggle('on',b===am));
     $('#afkt').placeholder=AM==='ai'?'Контекст для ИИ, например: на паре до 15:00':'Текст автоответа (можно оставить пустым)';return}
@@ -432,10 +493,89 @@ function demoX(p,b){
   if(p==='settings')return{ok:true,connected:true,full:true,afk:{on:false,mode:'text',text:'',since:''},bridge_me:'русский',bridge:[{chat:'1',name:'Anna',lang:'английский'}],persona:'',persona_max:500,
     personas:[{k:'teacher',t:'🎓 Учитель',v:'a'},{k:'short',t:'⚡ Кратко',v:'b'},{k:'coder',t:'👨‍💻 Senior-разработчик',v:'c'},{k:'friend',t:'🤝 Друг',v:'d'}]};
   if(p==='setsettings'||p==='zip')return{ok:true};
+  if(p==='env/status')return{ok:true,ready:true,net:'filtered',used_mb:2.4,quota_mb:1024,tools:{python3:true,node:true,npm:true,git:true,php:false}};
+  if(p==='env/exec'||p==='env/install')return{ok:true,job:'demo'};
+  if(p==='env/job')return{ok:true,out:'демо-режим: среда подключается на сервере\n',next:1,done:true,code:0,note:'',ms:300};
+  if(p==='env/ls')return{ok:true,items:[{p:'main.py',d:0,s:120},{p:'tests',d:1,s:0},{p:'tests/test_main.py',d:0,s:210}],more:false};
+  if(p==='env/read')return{ok:true,c:'print("демо")\n',s:14};
+  if(p.startsWith('env/'))return{ok:true};
+  if(p==='run')return{ok:true,out:'Привет из песочницы\n',err:'',code:0,ms:42,sandbox:true};
   if(p==='admin')return{ok:true,main:true,perms:['users','mutes','spam','ai','stats'],stats:{users:1240,connected:310,chat:980,restricted:4,tokens:1850000,afk:12,muted:7,spam:0,uptime:'3д 4ч 12м',mode:'webhook'}};
   if(p==='adminact')return{ok:true,msg:'Готово',user:{id:+(b.uid||1),name:'Демо',plan:'free',until:'',connected:true,chat:true,restricted:false}};
   return null}
 
-guide();show('guide');async function init(){try{const d=await api('init');ADM=!!d.admin;$('#model').textContent=d.model||'авто';$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
+
+// ===== Удалённая среда: терминал, пакеты, файлы =====
+let ENVON=false,EJ=null,ENEXT=0,EOUT='',EPOLL=0,EF=[],EFILE=null,EREADY=false;
+const ANSI=/\x1b\[[0-9;?]*[ -\/]*[@-~]/g,eclean=t=>t.replace(ANSI,'').replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+const fsz=n=>n>=1048576?(n/1048576).toFixed(1)+' МБ':n>=1024?Math.round(n/1024)+' КБ':n+' Б';
+async function eapi(op,b){try{return await api('env/'+op,b)}catch(_){return{ok:false,error:'Нет связи с ботом'}}}
+function envOpen(){
+  if(!$('#ec')){$('#env').innerHTML=`<div class=es id=est>Загружаю…</div>
+  <div class=eh>Терминал</div><pre class=eo id=eo>$ </pre>
+  <div class=erow><input id=ec placeholder="pytest, python main.py, npm test…" autocapitalize=off autocorrect=off autocomplete=off spellcheck=false><button class="ebtn go" id=ego>▶</button></div>
+  <div class=chips><button data-q="python main.py">python main.py</button><button data-q="pytest -q">pytest</button><button data-q="npm test">npm test</button><button data-q="ls -la">ls</button><button data-q="git status">git status</button></div>
+  <div class=eh>Пакеты</div>
+  <div class=erow><input id=ep placeholder="requests flask (через пробел)" autocapitalize=off autocorrect=off autocomplete=off spellcheck=false><button class=ebtn data-i=pip>pip</button><button class=ebtn data-i=npm>npm</button></div>
+  <div class=chips><button data-i=pip-r>pip install -r requirements.txt</button><button data-i=npm0>npm install</button></div>
+  <p class=note>Интернет у среды есть только во время установки пакетов; обычные команды идут без сети. Пакеты Python ставятся в папку проекта (.venv).</p>
+  <div class=eh>Файлы <button class=ebtn data-nf>＋ Файл</button></div><div id=efl></div>
+  <button class=eg data-rs>Сбросить среду (удалить все файлы)</button>`}
+  setGo();eStatus();eFiles()}
+function setGo(){const g=$('#ego');if(!g)return;g.textContent=EJ?'■':'▶';g.classList.toggle('stop',!!EJ);g.classList.toggle('go',!EJ)}
+function eShow(){const o=$('#eo');if(!o)return;const near=o.scrollHeight-o.scrollTop-o.clientHeight<40;o.textContent=eclean(EOUT).slice(-60000);if(near)o.scrollTop=o.scrollHeight}
+function eAdd(t){EOUT+=t;eShow()}
+async function eStatus(){const d=await eapi('status'),e=$('#est');if(!e)return;
+  if(!d.ok){e.innerHTML=`<span class=er>✕ ${esc(d.error||'ошибка')}</span>`;return}
+  EREADY=!!d.ready;
+  if(!d.ready){e.innerHTML=`<span class=er>Среда не готова: ${esc(d.reason||'')}</span>`;return}
+  const tl=Object.keys(d.tools||{}).filter(k=>d.tools[k]&&k!=='python3').concat('python').join(', ');
+  e.innerHTML=`<b>●</b> готова · ${d.used_mb} из ${d.quota_mb} МБ · ${esc(tl)}${d.net==='open'?' · <span class=er>сеть не ограничена</span>':''}`;
+  if(d.job&&!EJ)eStart(d.job.id,d.job.cmd)}
+function eStart(id,label){EJ=id;ENEXT=0;EOUT='$ '+label+'\n';eShow();setGo();ePoll()}
+async function ePoll(){clearTimeout(EPOLL);if(!EJ)return;
+  const d=await eapi('job',{job:EJ,since:ENEXT});
+  if(!d.ok){if(/Нет связи|недоступна/.test(d.error||'')){EPOLL=setTimeout(ePoll,2500);return}
+    EJ=null;setGo();eAdd('\n✕ '+(d.error||'ошибка'));return}
+  if(d.truncated)eAdd('\n… начало вывода пропущено …\n');
+  if(d.out)eAdd(d.out);ENEXT=d.next;
+  if(d.done){EJ=null;eAdd(`\n${d.note?d.note+'\n':''}— код ${d.code} · ${(d.ms/1000).toFixed(1)} с\n`);setGo();eStatus();eFiles();return}
+  EPOLL=setTimeout(ePoll,900)}
+async function eRun(op,body,label){
+  if(EJ)return toast('Уже выполняется команда');
+  EOUT='$ '+label+'\n';eShow();const r=await eapi(op,body);
+  if(!r.ok){eAdd('✕ '+(r.error||'ошибка')+'\n');return}
+  eStart(r.job,label)}
+async function eFiles(){const d=await eapi('ls'),l=$('#efl');if(!l)return;
+  if(!d.ok){l.innerHTML=`<p class=note>${esc(d.error||'')}</p>`;return}
+  EF=d.items.filter(x=>!x.p.split('/').some(s=>s[0]==='.'&&s!=='.gitignore'&&s!=='.env.example')&&!/(^|\/)(node_modules|__pycache__)(\/|$)/.test(x.p));
+  l.innerHTML=EF.length?EF.map((x,i)=>x.d?`<div class=fi><span>📁 ${esc(x.p)}/</span><span></span></div>`:`<button class=fi data-o=${i}><span>${esc(x.p)}</span><span>${fsz(x.s)}</span></button>`).join('')+(d.more?'<p class=note>Показана часть файлов</p>':''):'<p class=note>Пока пусто. Создай файл или отправь код из чата кнопкой «В среду».</p>'}
+function eEditor(p,text){EFILE=p||null;$('#sheet').innerHTML=`<h3>${p?'Файл':'Новый файл'}</h3><input class=enm id=enm value="${esc(p||'')}" placeholder="путь, например src/main.py" autocapitalize=off autocorrect=off spellcheck=false><textarea class=eed id=eed spellcheck=false>${esc(text||'')}</textarea><div class=two><button class="ebtn go" data-sv style="flex:1">Сохранить</button>${p?'<button class=ebtn data-dl>Удалить</button>':''}</div>`;$('#drawer').classList.add('on')}
+async function eOpen(p){$('#sheet').innerHTML=`<h3>${esc(p)}</h3><p class=note>Загружаю…</p>`;$('#drawer').classList.add('on');
+  const d=await eapi('read',{path:p});
+  if(!d.ok){$('#sheet').innerHTML=`<h3>${esc(p)}</h3><div class=err style="padding:0">✕ ${esc(d.error||'ошибка')}</div>`;return}
+  eEditor(p,d.c)}
+async function toEnv(name,code){const r=await eapi('write',{path:name,content:code});
+  if(!r.ok)return toast(r.error||'Не записалось');toast('Записано в среду: '+name);if($('#efl'))eFiles()}
+$('#env').addEventListener('click',async e=>{const g=s=>e.target.closest(s);hap();
+  if(g('#ego')){if(EJ){await eapi('cancel',{job:EJ});return}
+    const c=$('#ec').value.trim();if(!c)return;return eRun('exec',{cmd:c},c)}
+  const q=g('[data-q]');if(q){$('#ec').value=q.dataset.q;return eRun('exec',{cmd:q.dataset.q},q.dataset.q)}
+  const i=g('[data-i]');if(i){const k=i.dataset.i,pk=$('#ep').value.trim().split(/\s+/).filter(Boolean);
+    if(k==='pip-r')return eRun('install',{mgr:'pip-r'},'pip install -r requirements.txt');
+    if(k==='npm0')return eRun('install',{mgr:'npm',pkgs:[]},'npm install');
+    if(!pk.length&&k==='pip')return toast('Впиши названия пакетов');
+    return eRun('install',{mgr:k,pkgs:pk},k+' install '+pk.join(' '))}
+  const o=g('[data-o]');if(o)return eOpen(EF[+o.dataset.o].p);
+  if(g('[data-nf]'))return eEditor('','');
+  if(g('[data-rs]')){if(!await new Promise(r=>tg&&tg.showConfirm?tg.showConfirm('Удалить ВСЕ файлы и пакеты в среде?',r):r(confirm('Удалить ВСЕ файлы и пакеты в среде?'))))return;const r=await eapi('reset');toast(r.ok?'Среда сброшена':r.error||'Не удалось');eStatus();eFiles()}});
+$('#env').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='ec'){e.preventDefault();$('#ego').click()}});
+$('#sheet').addEventListener('click',async e=>{
+  if(e.target.closest('[data-sv]')){const p=($('#enm').value||'').trim();if(!p)return toast('Укажи имя файла');
+    const r=await eapi('write',{path:p,content:$('#eed').value});if(!r.ok)return toast(r.error||'Не сохранилось');
+    EFILE=p;toast('Сохранено');eFiles();eStatus()}
+  if(e.target.closest('[data-dl]')&&EFILE){const r=await eapi('rm',{path:EFILE});toast(r.ok?'Удалено':r.error||'Не удалось');if(r.ok){$('#drawer').classList.remove('on');eFiles();eStatus()}}});
+
+guide();show('guide');async function init(){try{const d=await api('init');ADM=!!d.admin;ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=d.model||'авто';$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
 render();init();
 </script></body></html>

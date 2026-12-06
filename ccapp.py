@@ -9,6 +9,7 @@
 HTML-файл claude_code_app.html должен лежать рядом с ботом. Нужен webhook-режим (HTTPS-адрес).
 Открыть приложение: команда /cc в чате с ботом.
 """
+import asyncio
 import hashlib
 import hmac
 import io
@@ -18,13 +19,20 @@ import time
 import zipfile
 from urllib.parse import parse_qsl
 
-from aiohttp import web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 
 HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_code_app.html")
 MAX_MSGS, MAX_LEN, AUTH_TTL = 24, 40000, 86400
+
+# ---------- Удалённая среда (отдельный контейнер ccenv, см. папку ccenv/) ----------
+# Установка пакетов, запуск тестов и правка файлов выполняются НЕ в процессе бота, а в отдельном сервисе.
+# Бот только проверяет Premium и пересылает запросы. CCENV_URL=http://ccenv:8080, CCENV_TOKEN=<тот же секрет>.
+ENV_URL, ENV_TOKEN = os.getenv("CCENV_URL", "").rstrip("/"), os.getenv("CCENV_TOKEN", "")
+ENV_OPS = {"status", "exec", "install", "job", "cancel", "ls", "read", "write", "rm", "reset"}
+_env_http: dict = {}
 
 SYSTEM = (
     "Ты Claude Code — опытный программист-агент в Telegram-мини-приложении. Отвечай на языке пользователя, "
@@ -61,6 +69,32 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         u = _user(req.headers.get("X-Init-Data", ""), token)
         return u["id"] if u else None
 
+    async def env(req: web.Request) -> web.Response:
+        uid = await auth(req)
+        if not uid:
+            return web.json_response({"ok": False, "error": "Открой приложение из Telegram"}, status=401)
+        if not (ENV_URL and ENV_TOKEN):
+            return web.json_response({"ok": False, "error": "Удалённая среда не подключена (нужны CCENV_URL и CCENV_TOKEN)"})
+        if not has_full_ai(uid):
+            return web.json_response({"ok": False, "error": "Нужен Premium — команда /premium"}, status=403)
+        op = req.match_info["op"]
+        if op not in ENV_OPS:
+            return web.json_response({"ok": False, "error": "Неизвестная операция"}, status=404)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        body = dict(body) if isinstance(body, dict) else {}
+        body["uid"] = uid                       # номер берём из подписи Telegram, а не из запроса
+        if "ses" not in _env_http:
+            _env_http["ses"] = ClientSession(timeout=ClientTimeout(total=40))
+        try:
+            async with _env_http["ses"].post(f"{ENV_URL}/v1/{op}", json=body, headers={"X-Env-Token": ENV_TOKEN}) as r:
+                data = await r.json(content_type=None)
+        except (ClientError, asyncio.TimeoutError, ValueError):
+            return web.json_response({"ok": False, "error": "Среда недоступна, попробуй позже"})
+        return web.json_response(data if isinstance(data, dict) else {"ok": False, "error": "Некорректный ответ среды"})
+
     async def init(req: web.Request) -> web.Response:
         uid = await auth(req)
         if not uid:
@@ -68,7 +102,9 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         pick = user_ai_pick(uid)
         model = pick[1] if pick else "авто"
         return web.json_response({"ok": True, "premium": bool(has_full_ai(uid)), "model": model,
-                                  "admin": bool(admin_fn and admin_fn(uid, True) is not None)})
+                                  "admin": bool(admin_fn and admin_fn(uid, True) is not None),
+                                  "run": {"srv": False, "php": False},
+                                  "env": bool(ENV_URL and ENV_TOKEN)})
 
     async def chat(req: web.Request) -> web.Response:
         uid = await auth(req)
@@ -224,6 +260,7 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         except Exception as e:
             return web.json_response({"ok": False, "error": f"Ошибка: {e}"[:200]})
 
+    app.router.add_post("/api/cc/env/{op}", env)
     app.router.add_post("/api/cc/zip", zipfiles)
     app.router.add_post("/api/cc/settings", settings)
     app.router.add_post("/api/cc/setsettings", setsettings)
@@ -261,3 +298,9 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
                 print("Кнопка меню приложения:", e)
 
     dp.startup.register(_menu)
+
+    async def _close_env(_: web.Application) -> None:
+        if "ses" in _env_http:
+            await _env_http["ses"].close()
+
+    app.on_cleanup.append(_close_env)
