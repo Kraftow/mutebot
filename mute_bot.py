@@ -101,7 +101,8 @@ CODE_CMDS = {".код", ".code"}
 SUMMARY_CMDS = {".итог", ".summary", ".саммари"}          # 💎 Premium
 TRANSLATE_CMDS = {".перевод", ".translate", ".tr"}        # 💎 Premium
 TONE_CMDS = {".тон", ".tone", ".стиль"}                   # 💎 Premium
-PREM_BIZ_CMDS = SUMMARY_CMDS | TRANSLATE_CMDS | TONE_CMDS
+BRIDGE_CMDS = {".мост", ".bridge"}                        # 💎 Premium: автоперевод переписки
+PREM_BIZ_CMDS = SUMMARY_CMDS | TRANSLATE_CMDS | TONE_CMDS | BRIDGE_CMDS
 
 MUTE_TEXT = "🔇 Пользователь замучен"
 UNMUTE_TEXT = "🔊 Пользователь размучен"
@@ -375,6 +376,7 @@ HELP_TEXT = (
     ".итог — 💎 пересказ переписки (Premium)\n"
     ".перевод [язык] — 💎 перевод сообщения (Premium)\n"
     ".тон стиль — 💎 переписать своё сообщение в нужном тоне (Premium)\n"
+    ".мост язык — 💎 автоперевод чата: его сообщения придут тебе переведёнными, твои уйдут на его языке (Premium)\n"
     "@бот в любом чате — фото, гифки и ИИ (инлайн-режим)\n"
     ".хелп — этот список"
 )
@@ -1858,6 +1860,8 @@ async def handle(m: Message, is_new: bool) -> None:
         if is_new and not text.startswith('.'):
             # владелец сам пишет в чат — автоответчик тут молчит AFK_PAUSE секунд
             afk_pause[(conn_id, m.chat.id)] = time.time() + AFK_PAUSE
+            if m.text and bridge_lang(conn_id, m.chat.id):
+                asyncio.create_task(bridge_out(m))           # 🌉 автоперевод своих сообщений
         # Главный аккаунт нельзя замутить или заспамить
         if m.chat.id in ADMIN_IDS and (
             cmd in MUTE_CMDS or cmd.startswith(".спам") or cmd.startswith(".spam")
@@ -1938,6 +1942,9 @@ async def handle(m: Message, is_new: bool) -> None:
     if m.chat.id in chats:
         await delete_msg(conn_id, m.message_id, m.chat.id)
         return
+
+    if is_new and text and bridge_lang(conn_id, m.chat.id):
+        asyncio.create_task(bridge_in(m))                    # 🌉 перевод сообщения собеседника владельцу
 
     # Автоответчик (АФК)
     if is_new and conn_id in afk:
@@ -4384,6 +4391,118 @@ async def translate_cmd(m: Message, owner_id: int) -> None:
     await _owner_dm(m, owner_id, f"🌍 Перевод ({m.chat.full_name or 'собеседник'}) → {lang}:\n\n«{target[:300]}»\n\n", out)
 
 
+# ----- 🌉 Мультиязычный мост: .мост язык — чат переводится автоматически в обе стороны -----
+# Сообщения собеседника приходят владельцу в чат с ботом уже переведёнными, а сообщения владельца
+# в этом чате сразу заменяются переводом на язык собеседника. Начни сообщение с «!» — оно уйдёт как есть.
+BRIDGE_DEFAULT_ME = "русский"
+
+
+def bridge_lang(conn_id: str, chat_id: int) -> str:
+    return premium.get("bridge", {}).get(conn_id, {}).get(str(chat_id), "")
+
+
+def bridge_me(owner_id: int) -> str:
+    return premium.get("bridge_me", {}).get(str(owner_id), BRIDGE_DEFAULT_ME)
+
+
+def _has_letters(t: str) -> bool:
+    return bool(re.search(r"[^\W\d_]{2,}", t))
+
+
+async def bridge_translate(text: str, target: str, owner_id: int) -> str | None:
+    """Перевод на target. None — переводить не нужно (уже на этом языке, нет слов) или ИИ не ответил."""
+    out = await ask_ai(
+        [{"role": "user", "content": text[:3000]}],
+        f"Ты переводчик в живой переписке. Переведи сообщение на язык: {target}. Если оно уже на этом языке "
+        "или в нём нечего переводить (смайлики, числа, ссылки, имена) — ответь ровно одним символом «=». "
+        "Иначе верни только перевод: без кавычек, пояснений и вступлений, сохрани тон, смайлики и ссылки.",
+        uid=owner_id, timeout=45)
+    out = out.strip()
+    if not out or out.startswith("⚠️"):
+        print("Мост: ИИ не перевёл:", out[:120])
+        return None
+    if out == "=" or out == text.strip():
+        return None
+    return out.strip('"«»')
+
+
+async def bridge_in(m: Message) -> None:
+    """Сообщение собеседника → перевод владельцу в чат с ботом (собеседник ничего не видит)."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    lang = bridge_lang(conn_id, chat_id)
+    text = (m.text or m.caption or "").strip()
+    if not lang or not _has_letters(text) or len(text) > 3000:
+        return
+    owner_id = await get_owner_id(conn_id)
+    if not has_full_ai(owner_id):
+        return
+    me = bridge_me(owner_id)
+    out = await bridge_translate(text, me, owner_id)
+    if not out:
+        return
+    try:
+        await bot.send_message(owner_id, f"🌉 {m.chat.full_name or 'Собеседник'} ({lang} → {me}):\n\n{out[:3800]}")
+    except Exception as e:
+        print("Мост: не удалось отправить владельцу:", e)
+
+
+async def bridge_out(m: Message) -> None:
+    """Сообщение владельца → заменяем текст переводом на язык собеседника. «!» в начале — не переводить."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    lang = bridge_lang(conn_id, chat_id)
+    text = (m.text or "").strip()
+    owner_id = m.from_user.id
+    if not lang or not text or not has_full_ai(owner_id):
+        return
+    if text.startswith("!"):
+        new = text[1:].strip()
+    elif _has_letters(text) and len(text) <= 3000:
+        new = await bridge_translate(text, lang, owner_id)
+    else:
+        return
+    if not new or new == text:
+        return
+    mark_touched(conn_id, m.message_id)              # наша правка — не «изменённое сообщение»
+    msg_cache.pop((conn_id, chat_id, m.message_id), None)
+    try:
+        await bot.edit_message_text(text=new[:4096], business_connection_id=conn_id,
+                                    chat_id=chat_id, message_id=m.message_id)
+        last_own[(conn_id, chat_id)] = (m.message_id, new)
+    except Exception as e:
+        print("Мост: не удалось заменить сообщение:", e)
+
+
+async def bridge_cmd(m: Message, owner_id: int) -> None:
+    """.мост язык — включить для этого чата · .мост выкл — выключить · .мост я язык — твой язык."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    arg = cmd_arg(m).strip()
+    low = arg.lower()
+    await delete_msg(conn_id, m.message_id, chat_id)
+    store = premium.setdefault("bridge", {}).setdefault(conn_id, {})
+    key, name = str(chat_id), (m.chat.full_name or "собеседник")
+    if low.startswith(("я ", "me ")):
+        lang = arg.split(maxsplit=1)[1].strip()[:30]
+        premium.setdefault("bridge_me", {})[str(owner_id)] = lang
+        note = f"🌉 Твой язык: {lang}. Сообщения собеседников будут переводиться на него."
+    elif low in ("выкл", "off", "стоп", "stop", "выключить") or (not arg and key in store):
+        store.pop(key, None)
+        note = f"🌉 Мост выключен: {name}."
+    elif not arg:
+        note = ("🌉 Укажи язык собеседника: .мост английский\n"
+                "Выключить: .мост выкл · твой язык (сейчас " + bridge_me(owner_id) + "): .мост я украинский")
+    elif len(arg) > 30 or not _has_letters(arg):
+        note = "⚠️ Не понял язык. Пример: .мост английский"
+    else:
+        store[key] = arg
+        note = (f"🌉 Мост включён: {name}\n"
+                f"• его сообщения ({arg}) придут сюда переведёнными на {bridge_me(owner_id)}\n"
+                f"• твои сообщения в чате сразу заменяются переводом на {arg}\n"
+                "• не хочешь переводить — начни сообщение с «!»\n"
+                "• выключить: .мост выкл")
+    _save_premium()
+    await _dm_notice(owner_id, note)
+
+
 TONE_HINT = "⚠️ Укажи тон: .тон вежливо / дерзко / смешно / строго / тепло / кратко / деловой"
 
 
@@ -4433,6 +4552,8 @@ async def premium_biz_cmd(m: Message, first: str) -> None:
             await summary_cmd(m, owner_id)
         elif first in TRANSLATE_CMDS:
             await translate_cmd(m, owner_id)
+        elif first in BRIDGE_CMDS:
+            await bridge_cmd(m, owner_id)
         else:
             await tone_cmd(m, owner_id)
     except Exception as e:
@@ -6862,6 +6983,7 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         "• 📝 <code>.итог</code> — ИИ пересказывает переписку в любом чате (видишь только ты)\n"
         "• 🌍 <code>.перевод</code> — перевод сообщений собеседника и твоих\n"
         "• 🎭 <code>.тон дерзко</code> — переписывает твоё сообщение в нужном тоне\n"
+        "• 🌉 <code>.мост английский</code> — чат переводится автоматически в обе стороны\n"
         "• 🧠 Память ИИ: /remember — ИИ знает факты о тебе, в том числе когда пишет за тебя (<code>.ии</code>)\n"
         + (f"• 🤝 Приглашай друзей: +{REF_DAYS} дн. бесплатно за каждого, кто купит Premium — /ref\n" if REF_DAYS > 0 else "")
         + "• 🎟 Промокоды — /promo КОД · 🔔 напоминание о продлении\n\n"
@@ -7448,6 +7570,8 @@ def run_webhook() -> None:
     dp.startup.register(on_startup)
     app = web.Application()
     app.router.add_get("/", health)
+    import ccapp
+    ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS)
     SimpleRequestHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET
     ).register(app, path=WEBHOOK_PATH)
