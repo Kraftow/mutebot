@@ -45,6 +45,8 @@
 
 import asyncio
 import base64
+import contextlib
+import contextvars
 import io
 import json
 import os
@@ -76,8 +78,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, ReplyKeyboardMarkup,
-                           ReplyKeyboardRemove)
+from aiogram.types import (BufferedInputFile, FSInputFile, KeyboardButton, MessageEntity,
+                           ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from aiogram.types import (ChosenInlineResult, InlineQuery, InlineQueryResultArticle,
                            InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InputTextMessageContent)
 
@@ -235,11 +237,26 @@ AI_PROVIDERS: dict[str, dict] = {
                   "url": "https://openrouter.ai/api/v1/chat/completions",
                   "key": os.getenv("OPENROUTER_API_KEY"),
                   "model": os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4-flash:free")}),
-    "opus": {"label": "🎼 Opus Proxy", "env": "OPUS_API_KEY",
+    "opus": {"label": "🎼 Opus Proxy (только админы)", "env": "OPUS_API_KEY",
              "url": OPUS_API_URL,
              "key": os.getenv("OPUS_API_KEY"),
              "model": OPUS_MODEL},
 }
+# У Opus Proxy на тарифе лимит одновременных запросов (обычно 1) — ставим их в очередь.
+OPUS_CONCURRENCY = max(1, int(os.getenv("OPUS_CONCURRENCY", "1") or 1))
+_prov_slots: dict[str, asyncio.Semaphore] = {}
+
+
+def provider_slot(cfg: dict):
+    """async with provider_slot(cfg): — для Opus пускает не больше OPUS_CONCURRENCY запросов разом."""
+    if cfg.get("env") != "OPUS_API_KEY":
+        return contextlib.nullcontext()
+    sem = _prov_slots.get("opus")
+    if sem is None:
+        sem = _prov_slots["opus"] = asyncio.Semaphore(OPUS_CONCURRENCY)
+    return sem
+
+
 def auth_headers(cfg: dict) -> dict:
     """Заголовки авторизации: Bearer для всех; Opus Proxy ждёт ещё и x-api-key."""
     h = {"Authorization": f"Bearer {cfg['key']}"}
@@ -558,6 +575,40 @@ GEMINI_FALLBACKS = [x.strip() for x in os.getenv(
 ).split(",") if x.strip()]
 
 
+# Какая модель реально ответила на последний запрос (ставится в _ask_ai_once / ask_gemini).
+ai_model_used: contextvars.ContextVar[str] = contextvars.ContextVar("ai_model_used", default="")
+# Подпись «модель: текст» в чатах с другими людьми (.ии, АФК) по умолчанию выключена,
+# чтобы собеседник не видел название модели. Включить: AI_TAG_IN_CHATS=1
+AI_TAG_IN_CHATS = os.getenv("AI_TAG_IN_CHATS", "0") == "1"
+
+
+def _u16(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def tag_plain(answer: str, head: str = "") -> tuple[str, list[MessageEntity] | None]:
+    """head + «модель: ответ». Название модели — жирным (через entities, ответ не трогаем)."""
+    model = ai_model_used.get()
+    if not model or answer.startswith("⚠️"):
+        return head + answer, None
+    return (f"{head}{model}: {answer}",
+            [MessageEntity(type="bold", offset=_u16(head), length=_u16(model))])
+
+
+def tag_md(answer: str) -> str:
+    """«**модель**: ответ» для ответов, которые выводятся через markdown → HTML (режим кода)."""
+    model = ai_model_used.get()
+    return answer if not model or answer.startswith("⚠️") else f"**{model}**: {answer}"
+
+
+def tag_chat(answer: str) -> str:
+    """Обычная подпись «модель: ответ» для чатов с людьми — только если включено AI_TAG_IN_CHATS=1."""
+    model = ai_model_used.get()
+    if not AI_TAG_IN_CHATS or not model or answer.startswith("⚠️"):
+        return answer
+    return f"{model}: {answer}"
+
+
 async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | None,
                      timeout: int) -> str:
     """Родной API Gemini. При перегрузке (503/429) пробует повторить и запасные модели."""
@@ -594,6 +645,7 @@ async def ask_gemini(cfg: dict, messages: list[dict], system: str, uid: int | No
                     record_usage(uid, {"usage": {"total_tokens": total}}, system, messages, text)
                     if model != cfg["model"]:
                         print("Gemini: ответила запасная модель", model)
+                    ai_model_used.set(model)
                     return text
                 err = data.get("error") if isinstance(data, dict) else data
                 code = err.get("code") if isinstance(err, dict) else None
@@ -622,8 +674,16 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
 async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None,
                        timeout: int = 90, task: str | None = None) -> str:
     pid, cfg = ai_for(task)                  # выбранный в админ-панели ИИ (для кода может быть свой)
+    if pid == "opus" and not (uid and is_panel_admin(uid)):
+        # Opus Proxy — только для админов и главных админов; остальным отвечает основной ИИ
+        pid = "main"
+        cfg = dict(AI_PROVIDERS["main"])
+        chosen = (ai_choice.get("models") or {}).get("main")
+        if chosen:
+            cfg["model"] = chosen
     if not cfg["key"]:
         return "⚠️ Не задан AI_API_KEY"
+    ai_model_used.set(cfg["model"])
     payload = {
         "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, *messages],
@@ -634,13 +694,19 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
     url = cfg["url"]
     data = None
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post(
-                url, json=payload, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as r:
-                http_status = r.status
-                data = await r.json(content_type=None)
+        for _try in range(4):
+            async with provider_slot(cfg):
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(
+                        url, json=payload, headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as r:
+                        http_status = r.status
+                        data = await r.json(content_type=None)
+            if http_status == 429 and "concurrent" in str(data).lower() and _try < 3:
+                await asyncio.sleep(2 + 2 * _try)       # прокси ещё держит прошлый запрос — ждём и повторяем
+                continue
+            break
         # Gemini при ошибках отдаёт список [{"error": {...}}]
         if isinstance(data, list):
             data = data[0] if data else {}
@@ -657,6 +723,8 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
             return f"⚠️ Ошибка ИИ ({http_status}): {err}"
         answer = (data["choices"][0]["message"]["content"] or "").strip() or "…"
         record_usage(uid, data, system, messages, answer)
+        if pid == "opus":
+            opus_track(uid, data, system, messages, answer)
         return answer
     except Exception as e:
         return f"⚠️ Ошибка ИИ: {e}"
@@ -689,7 +757,7 @@ async def ai_reply(m: Message) -> None:
     msg_id = await replace_text(m, "✍️ ...")
     answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_REPLY,
                           uid=await get_owner_id(conn_id))
-    await set_text(conn_id, chat_id, msg_id, answer[:4000])
+    await set_text(conn_id, chat_id, msg_id, tag_chat(answer)[:4000])
 
 
 # ---------- Расшифровка голосовых (.текст) ----------
@@ -1637,10 +1705,10 @@ async def explain_cmd(m: Message) -> None:
     prompt = (f"Контекст переписки:\n{ctx}\n\n" if ctx else "") + f"Объясни это сообщение:\n{target[:2000]}"
     answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_EXPLAIN, uid=owner_id)
     who = m.chat.full_name or "собеседника"
-    text = f"🧠 Объяснение ({who}):\n\n«{target[:300]}»\n\n{answer}"
+    text, ents = tag_plain(answer, f"🧠 Объяснение ({who}):\n\n«{target[:300]}»\n\n")
     try:
-        for part in split_text(text):
-            await bot.send_message(owner_id, part)
+        for i, part in enumerate(split_text(text)):
+            await bot.send_message(owner_id, part, entities=ents if i == 0 else None, parse_mode=None)
     except Exception as e:
         # владелец ни разу не нажал /start в чате с ботом — показываем в чате на 20 сек
         print("Не удалось отправить объяснение владельцу:", e)
@@ -2084,6 +2152,146 @@ def record_usage(uid: int | None, data: dict, system: str, messages: list[dict],
         print("Не удалось записать токены:", e)
 
 
+# ---------- Учёт токенов Claude (Opus Proxy) ----------
+# Считаем расход за «окно» (по умолчанию 24 ч от первого запроса, как у тарифа прокси) и шлём
+# главным админам уведомления при 25 / 50 / 75 / 100% лимита. Лимит и окно можно поправить в панели.
+OPUS_USAGE_FILE = "opus_usage.json"
+OPUS_TOKEN_LIMIT = int(float(os.getenv("OPUS_TOKEN_LIMIT", "300000") or 300000))
+OPUS_WINDOW_SEC = int(float(os.getenv("OPUS_WINDOW_HOURS", "24") or 24) * 3600)
+OPUS_NOTIFY_STEPS = (25, 50, 75, 100)
+opus_usage: dict = _read_json(OPUS_USAGE_FILE, {})
+
+
+def opus_state() -> dict:
+    st = opus_usage
+    st.setdefault("limit", OPUS_TOKEN_LIMIT)
+    for k in ("used", "req", "start", "end", "total"):
+        st.setdefault(k, 0)
+    st.setdefault("notified", [])
+    st.setdefault("by_user", {})
+    return st
+
+
+def opus_roll_window(now: float | None = None) -> None:
+    """Окно закончилось — счётчик обнуляется, новое окно начнётся с первого запроса."""
+    st = opus_state()
+    if st["end"] and (now or time.time()) >= st["end"]:
+        st.update(used=0, req=0, start=0, end=0, notified=[], by_user={})
+        _write_json(OPUS_USAGE_FILE, opus_usage)
+
+
+def fmt_left(sec: float) -> str:
+    sec = max(0, int(sec))
+    h, mi = sec // 3600, sec % 3600 // 60
+    return f"{h} ч {mi} мин" if h else f"{mi} мин"
+
+
+def opus_left_text(st: dict) -> str:
+    if not st["end"]:
+        return "окно начнётся с первого запроса"
+    return f"сброс через {fmt_left(st['end'] - time.time())} ({fmt_ts(st['end'])})"
+
+
+async def opus_notify(step: int) -> None:
+    st = opus_state()
+    text = (f"🎼 <b>Токены Claude: потрачено {step}%</b>\n"
+            f"{fmt_tokens(st['used'])} / {fmt_tokens(st['limit'])}\n"
+            f"⏳ {opus_left_text(st)}")
+    if step >= 100:
+        text += "\n⚠️ Лимит исчерпан — дальше возможны ошибки 429."
+    for aid in sorted(ADMIN_IDS):
+        try:
+            await bot.send_message(aid, text, parse_mode="HTML")
+        except Exception as e:
+            print("Не удалось отправить уведомление о токенах Claude:", aid, e)
+
+
+def opus_track(uid: int | None, data: dict, system: str, messages: list[dict], answer: str) -> None:
+    """Записывает токены запроса к Opus Proxy и шлёт уведомление при пересечении 25/50/75/100%."""
+    try:
+        usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+        tokens = usage.get("total_tokens") or (
+            (usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            + (usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+        if not tokens:
+            chars = len(system) + sum(len(str(x.get("content", ""))) for x in messages) + len(answer)
+            tokens = chars // 3
+        st = opus_state()
+        now = time.time()
+        opus_roll_window(now)
+        if not st["end"]:
+            st["start"], st["end"] = now, now + OPUS_WINDOW_SEC
+        st["used"] += int(tokens)
+        st["total"] += int(tokens)
+        st["req"] += 1
+        row = st["by_user"].setdefault(str(uid or 0), {"tokens": 0, "req": 0})
+        row["tokens"] += int(tokens)
+        row["req"] += 1
+        pct = st["used"] * 100 / max(1, st["limit"])
+        crossed = [x for x in OPUS_NOTIFY_STEPS if pct >= x and x not in st["notified"]]
+        if crossed:
+            st["notified"] = sorted(set(st["notified"]) | set(crossed))
+            asyncio.get_running_loop().create_task(opus_notify(max(crossed)))
+        _write_json(OPUS_USAGE_FILE, opus_usage)
+        schedule_usage_backup()
+    except Exception as e:
+        print("Не удалось записать токены Claude:", e)
+
+
+def parse_tokens(text: str) -> int | None:
+    """'300000', '300 000', '300k', '0.3m' -> число токенов."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", text.strip().lower().replace(" ", "").replace(",", "."))
+    if not m:
+        return None
+    return int(float(m.group(1)) * {"": 1, "k": 1000, "m": 1_000_000}[m.group(2)])
+
+
+def parse_duration(text: str) -> int | None:
+    """'23h14m', '23ч 14м', '23:14', '45m' -> секунды."""
+    t = text.strip().lower()
+    m = re.fullmatch(r"(\d{1,3}):(\d{2})", t)
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60
+    h = re.search(r"(\d+)\s*(?:h|ч)", t)
+    mi = re.search(r"(\d+)\s*(?:m|м)", t)
+    if not (h or mi):
+        return None
+    return (int(h.group(1)) if h else 0) * 3600 + (int(mi.group(1)) if mi else 0) * 60
+
+
+async def opus_view(viewer: int) -> tuple[str, InlineKeyboardMarkup]:
+    st = opus_state()
+    opus_roll_window()
+    limit, used = max(1, st["limit"]), st["used"]
+    pct = used * 100 / limit
+    filled = min(10, int(pct // 10))
+    bar = "█" * filled + "░" * (10 - filled)
+    rows_u = sorted(st["by_user"].items(), key=lambda x: -x[1].get("tokens", 0))
+    await ensure_info([int(u) for u, _ in rows_u if u.isdigit() and int(u) > 0])
+    lines = [f"{i}. {html_escape(user_name(int(u)))}{' 👑' if int(u) in ADMIN_IDS else ''} "
+             f"(<code>{u}</code>) — <b>{fmt_tokens(r.get('tokens', 0))}</b> · {r.get('req', 0)} запр."
+             for i, (u, r) in enumerate(rows_u[:15], 1)]
+    cfg = AI_PROVIDERS["opus"]
+    text = (f"🎼 <b>Токены Claude (Opus Proxy)</b>\n"
+            f"Ключ: {'✅ задан' if cfg['key'] else '❌ нет OPUS_API_KEY'} · модель <code>{html_escape(cfg['model'])}</code>\n"
+            f"🔒 Доступен только админам и главным админам\n\n"
+            f"<code>{bar}</code> <b>{pct:.0f}%</b>\n"
+            f"Потрачено: <b>{fmt_tokens(used)}</b> из <b>{fmt_tokens(limit)}</b>\n"
+            f"Запросов в окне: <b>{st['req']}</b>\n"
+            f"⏳ {opus_left_text(st)}\n"
+            f"За всё время: <b>{fmt_tokens(st['total'])}</b>\n"
+            f"🔔 Уведомления: каждые 25% лимита\n\n"
+            + ("<b>Кто тратит в этом окне:</b>\n" + "\n".join(lines) if lines else "В этом окне Claude ещё не использовали")
+            + "\n\n<i>Считается по ответам прокси (usage). У самого сервиса счётчик может чуть отличаться — "
+              "тогда поправь расход или время сброса кнопками ниже.</i>")
+    kb = [[btn("🔄 Обновить", "adm:ox")]]
+    if is_main(viewer):
+        kb += [[btn("✏️ Лимит", "adm:oxl"), btn("📝 Расход", "adm:oxu")],
+               [btn("⏱ Сброс через…", "adm:oxs"), btn("🧹 Новое окно", "adm:oxr")]]
+    kb.append([btn("⬅️ В меню", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
 # Файл на диске Render пропадает при перезапуске, поэтому копию учёта токенов
 # храним в Telegram: закреплённый документ в личном чате главного админа с ботом.
 USAGE_BACKUP_DELAY = 20              # сек. после последнего запроса (чтобы не слать на каждый)
@@ -2115,7 +2323,7 @@ async def backup_usage() -> None:
     chat = _backup_chat()
     if chat is None:
         return
-    state = {"ai_usage": ai_usage, "ai_choice": ai_choice,
+    state = {"ai_usage": ai_usage, "ai_choice": ai_choice, "opus_usage": opus_usage,
              "msg_cache": [[k[0], k[1], k[2], v] for k, v in msg_cache.items()]}
     raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
     doc = BufferedInputFile(raw, "bot_state.json")
@@ -2162,6 +2370,10 @@ async def restore_usage() -> None:
             ai_usage.update(data["ai_usage"])
             _write_json(AI_USAGE_FILE, ai_usage)
             print("Учёт токенов восстановлен из Telegram")
+        if not opus_usage and isinstance(data.get("opus_usage"), dict):
+            opus_usage.update(data["opus_usage"])
+            _write_json(OPUS_USAGE_FILE, opus_usage)
+            print("Учёт токенов Claude восстановлен из Telegram")
         if not ai_choice and isinstance(data.get("ai_choice"), dict):
             ai_choice.update(data["ai_choice"])
             _write_json(AI_CHOICE_FILE, ai_choice)
@@ -2327,7 +2539,7 @@ async def afk_ai_worker(conn_id: str, chat_id: int, owner_id: int, last_text: st
             print("АФК ИИ:", answer)
             return
         afk_replies[key] = afk_replies.get(key, 0) + 1
-        await bot.send_message(chat_id, answer[:4000], business_connection_id=conn_id)
+        await bot.send_message(chat_id, tag_chat(answer)[:4000], business_connection_id=conn_id)
     except asyncio.CancelledError:
         pass
     except Exception as e:
@@ -3033,6 +3245,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         ("bc", "📢 Рассылка", "adm:bc"), ("spam", "🛑 Стоп весь спам", "adm:spam_stop"),
         ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
     ]
+    items.append((None, "🎼 Токены Claude", "adm:ox"))
     if is_main(uid):
         items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
         items.append((None, "🛡 Админы", "adm:ads"))
@@ -3115,10 +3328,11 @@ async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: s
                 headers = auth_headers(cfg)
                 body = {"model": model, "messages": [{"role": "user", "content": "ok"}],
                         token_field: 16}
-            async with sess.post(url, json=body, headers=headers,
-                                 timeout=aiohttp.ClientTimeout(total=25)) as r:
-                status = r.status
-                data = await r.json(content_type=None)
+            async with provider_slot(cfg):
+                async with sess.post(url, json=body, headers=headers,
+                                     timeout=aiohttp.ClientTimeout(total=25)) as r:
+                    status = r.status
+                    data = await r.json(content_type=None)
         except Exception:
             return "bad"                      # не ответила за 25 сек — для бота не годится
         if isinstance(data, list):
@@ -4299,7 +4513,7 @@ async def on_admin_input(m: Message) -> None:
     mode = admin_wait.pop(admin_id)
     kind = mode[0]
     need = {"find": "users", "msg": "msg", "bc": "bc", "cert": "joke"}.get(kind)
-    if (kind == "addadm" and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
+    if (kind in ("addadm", "oxl", "oxu", "oxs") and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
         await m.answer("⛔ Нет доступа к этому разделу")
         return
 
@@ -4326,6 +4540,33 @@ async def on_admin_input(m: Message) -> None:
             rows.append([btn("⬅️ В меню", "adm:menu")])
             await m.answer(f"🔎 Найдено: {len(found)}",
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    elif kind in ("oxl", "oxu", "oxs"):
+        st = opus_state()
+        if kind == "oxs":
+            secs = parse_duration(m.text)
+            ok = secs is not None and 0 < secs <= max(OPUS_WINDOW_SEC, 24 * 3600) * 2
+            if ok:
+                now = time.time()
+                st["end"] = now + secs
+                st["start"] = st["end"] - OPUS_WINDOW_SEC
+        else:
+            val = parse_tokens(m.text)
+            ok = val is not None and (val > 0 if kind == "oxl" else val >= 0)
+            if ok:
+                st["limit" if kind == "oxl" else "used"] = val
+        if not ok:
+            admin_wait[admin_id] = (kind,)
+            await m.answer("🤷 Не понял формат. Попробуй ещё раз или нажми «Отмена».", reply_markup=cancel_kb())
+            return
+        pct = st["used"] * 100 / max(1, st["limit"])
+        st["notified"] = [x for x in OPUS_NOTIFY_STEPS if pct >= x]    # уже пройденные пороги не повторяем
+        if kind == "oxu" and not st["end"]:
+            st["start"], st["end"] = time.time(), time.time() + OPUS_WINDOW_SEC
+        _write_json(OPUS_USAGE_FILE, opus_usage)
+        schedule_usage_backup()
+        text, kb = await opus_view(admin_id)
+        await m.answer("✅ Сохранено\n\n" + text, reply_markup=kb, parse_mode="HTML")
 
     elif kind == "addadm":
         q = m.text.strip()
@@ -4406,7 +4647,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     # Проверка прав на раздел (права проверяются при каждом нажатии)
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
-               "aic", "aics", "aicp", "aicr", "aicc"):
+               "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -4587,6 +4828,24 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     elif act == "tk":
         await show(await tokens_view(int(arg) if arg.isdigit() else 0))
+
+    elif act in ("ox", "oxr"):
+        if act == "oxr":
+            st = opus_state()
+            st.update(used=0, req=0, start=0, end=0, notified=[], by_user={})
+            _write_json(OPUS_USAGE_FILE, opus_usage)
+            schedule_usage_backup()
+            notice = "Новое окно: счётчик обнулён"
+        await show(await opus_view(admin_id))
+
+    elif act in ("oxl", "oxu", "oxs"):
+        admin_wait[admin_id] = (act,)
+        prompt = {
+            "oxl": "✏️ Отправь новый лимит токенов за окно, например <code>300000</code>, <code>300k</code> или <code>0.3m</code>.",
+            "oxu": "📝 Отправь, сколько токенов уже потрачено в этом окне (по данным кабинета прокси), например <code>45000</code> или <code>45k</code>.",
+            "oxs": "⏱ Отправь, через сколько сбросится окно (как в кабинете: «resets in …»), например <code>23h14m</code>, <code>23ч 14м</code> или <code>23:14</code>.",
+        }[act]
+        await edit_panel(cq, prompt, cancel_kb())
 
     elif act == "st":
         await show(stats_view())
@@ -4967,7 +5226,7 @@ async def code_answer(m: Message, prompt: str) -> None:
         await m.answer(answer)
         return
     hist.append({"role": "assistant", "content": answer})
-    await send_code_answer(m, answer)
+    await send_code_answer(m, tag_md(answer))
 
 
 def _ai_chat_allowed(uid: int) -> bool:
@@ -5020,8 +5279,10 @@ async def on_private_text(m: Message) -> None:
     else:
         hist.pop()   # не засоряем историю неудачным запросом
     kb = main_kb(m.from_user.id) if m.from_user.id not in kb_shown else None   # кнопки — тем, кто их ещё не видел
-    for i, part in enumerate(split_text(answer)):
-        await m.answer(part, reply_markup=kb if i == 0 else None)
+    tagged, ents = tag_plain(answer)
+    for i, part in enumerate(split_text(tagged)):
+        await m.answer(part, reply_markup=kb if i == 0 else None,
+                       entities=ents if i == 0 else None, parse_mode=None)
 
 
 @dp.message(F.chat.type == "private", F.photo)
