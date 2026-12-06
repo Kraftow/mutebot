@@ -98,6 +98,10 @@ TTS_CMDS = {".озвучь", ".say", ".tts"}
 EXPLAIN_CMDS = {".объясни", ".обьясни", ".обясни", ".explain"}   # с ъ, с ь и без
 FIX_CMDS = {".исправь", ".fix"}
 CODE_CMDS = {".код", ".code"}
+SUMMARY_CMDS = {".итог", ".summary", ".саммари"}          # 💎 Premium
+TRANSLATE_CMDS = {".перевод", ".translate", ".tr"}        # 💎 Premium
+TONE_CMDS = {".тон", ".tone", ".стиль"}                   # 💎 Premium
+PREM_BIZ_CMDS = SUMMARY_CMDS | TRANSLATE_CMDS | TONE_CMDS
 
 MUTE_TEXT = "🔇 Пользователь замучен"
 UNMUTE_TEXT = "🔊 Пользователь размучен"
@@ -368,6 +372,9 @@ HELP_TEXT = (
     ".курс — курсы валют и крипты\n"
     "/premium — подписка: все модели, /model, /persona, /usage, /ref, /promo\n"
     "/ads — включить/выключить рекламу Premium\n"
+    ".итог — 💎 пересказ переписки (Premium)\n"
+    ".перевод [язык] — 💎 перевод сообщения (Premium)\n"
+    ".тон стиль — 💎 переписать своё сообщение в нужном тоне (Premium)\n"
     "@бот в любом чате — фото, гифки и ИИ (инлайн-режим)\n"
     ".хелп — этот список"
 )
@@ -377,6 +384,7 @@ dp = Dispatcher()
 
 spam_tasks: dict[tuple[str, int], asyncio.Task] = {}
 history: dict[tuple[str, int], deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY))
+long_history: dict[tuple[str, int], deque] = defaultdict(lambda: deque(maxlen=80))   # для .итог
 chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=AI_HISTORY * 3))   # Premium помнит больше
 CODE_HISTORY = 30                                       # режим /code помнит больше сообщений
 code_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=CODE_HISTORY * 3))
@@ -781,8 +789,9 @@ async def ai_reply(m: Message) -> None:
                else "Напиши мой следующий ответ собеседнику.")
 
     msg_id = await replace_text(m, "✍️ ...")
-    answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_REPLY,
-                          uid=await get_owner_id(conn_id))
+    owner = await get_owner_id(conn_id)
+    answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_REPLY + memory_block(owner),
+                          uid=owner)
     await set_text(conn_id, chat_id, msg_id, tag_chat(answer)[:4000])
 
 
@@ -1813,6 +1822,7 @@ async def handle(m: Message, is_new: bool) -> None:
     if is_bot_message(m) or (not is_new and (conn_id, m.message_id) in bot_touched):
         if is_bot_message(m) and is_new and text and not text.startswith("."):
             history[(conn_id, m.chat.id)].append(("me", text))
+            long_history[(conn_id, m.chat.id)].append(("me", text[:500]))
         return
 
     if is_owner and is_new and text and not text.startswith(".") and m.text:
@@ -1821,6 +1831,7 @@ async def handle(m: Message, is_new: bool) -> None:
     # Запоминаем переписку для ИИ (команды и удаляемые сообщения не пишем)
     if is_new and text and not text.startswith(".") and (is_owner or m.chat.id not in chats):
         history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text))
+        long_history[(conn_id, m.chat.id)].append(("me" if is_owner else "them", text[:500]))
 
     # Сохранение сообщений собеседника (чтобы показать удалённые/изменённые)
     # Сохраняем сообщения всех собеседников, включая админов и тех, кто сам
@@ -1900,6 +1911,8 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(fix_cmd(m))
         elif first in CODE_CMDS:
             asyncio.create_task(code_cmd(m))
+        elif first in PREM_BIZ_CMDS:
+            asyncio.create_task(premium_biz_cmd(m, first))
         return
 
     # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
@@ -2399,6 +2412,7 @@ async def restore_usage() -> None:
         if not premium and isinstance(data.get("premium"), dict):
             premium.update(data["premium"])
             _write_json(PREMIUM_FILE, premium)
+            apply_premium_settings()
             print("Подписки Premium восстановлены из Telegram")
         if not opus_usage and isinstance(data.get("opus_usage"), dict):
             opus_usage.update(data["opus_usage"])
@@ -3215,8 +3229,8 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
     if has_full_ai(uid):                         # меню Premium: лимит Claude, провайдеры и т.д.
         rows.append([KeyboardButton(text=BTN_OPUS), KeyboardButton(text=BTN_PROV)])
         rows.append([KeyboardButton(text=BTN_PERSONA), KeyboardButton(text=BTN_USAGE)])
-        if REF_DAYS > 0:
-            rows.append([KeyboardButton(text=BTN_REF)])
+        rows.append([KeyboardButton(text=BTN_MEM)]
+                    + ([KeyboardButton(text=BTN_REF)] if REF_DAYS > 0 else []))
     kb_shown.add(uid)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
@@ -3642,6 +3656,121 @@ def make_premium_banner() -> bytes:
     return cv.done()
 
 
+def make_premium_anim() -> bytes:
+    """Анимированная реклама Premium (зацикленный GIF): пульс алмаза, блики на заголовке,
+    плашки с преимуществами появляются по очереди, внизу пульсирует цена."""
+    import math
+    from PIL import Image, ImageChops, ImageDraw
+    W, H, N = 640, 360, 40
+    S = _Cv.S
+    base = _Cv(W, H, (30, 10, 84), (118, 34, 164))
+    feats = ["Без лимита запросов", "GPT · Gemini · DeepSeek", "Claude Opus", "Свой характер ИИ",
+             ".итог  .перевод  .тон", "Память: ИИ знает тебя"]
+    lowest = min(st for _, st in PREMIUM_PLANS)
+    price = f"от {lowest} Stars" + (f"  ·  {PREMIUM_TRIAL_DAYS} дн. бесплатно" if PREMIUM_TRIAL_DAYS > 0 else "")
+    bokeh = [(80, 60, 70, 0.0, 1), (560, 300, 90, 0.3, 1), (330, 40, 50, 0.6, 2),
+             (610, 80, 60, 0.8, 1), (40, 320, 55, 0.5, 2)]
+    sparks = [(300, 28, 9, 0.0), (610, 140, 7, 0.25), (430, 104, 8, 0.5), (24, 170, 6, 0.75),
+              (606, 252, 8, 0.1), (22, 36, 7, 0.4), (250, 342, 6, 0.9)]
+
+    def clamp(v: float) -> float:
+        return max(0.0, min(1.0, v))
+
+    def sparkle(cv: _Cv, cx: float, cy: float, r: float, alpha: int) -> None:
+        if r < 0.5:
+            return
+        q = r * 0.25
+        cv.poly([(cx, cy - r), (cx + q, cy - q), (cx + r, cy), (cx + q, cy + q), (cx, cy + r),
+                 (cx - q, cy + q), (cx - r, cy), (cx - q, cy - q)], (255, 255, 255, alpha))
+
+    frames = []
+    for f in range(N):
+        t = f / N
+        cv = _Cv.__new__(_Cv)                                   # копия готового фона — градиент не рисуем заново
+        cv.w, cv.h, cv.img, cv._fonts = W, H, base.img.copy(), base._fonts
+        cv.d = ImageDraw.Draw(cv.img, "RGBA")
+        for x, y, r, ph, k in bokeh:
+            a = 2 * math.pi * (t * k + ph)
+            cv.circle((x + 14 * math.sin(a), y + 10 * math.cos(a)), r, fill=(255, 255, 255, 13 + int(8 * math.sin(a))))
+        for x, y, r, ph in sparks:
+            sparkle(cv, x, y, r * math.sin(math.pi * ((t + ph) % 1.0)) ** 2 * 1.4, 230)
+
+        # алмаз слева: дышит и светится
+        pulse = math.sin(2 * math.pi * t)
+        k = 0.36 * (1 + 0.05 * pulse)
+        cx, cy = 96, 84
+        cv.circle((cx, cy + 20), 84 + 6 * pulse, fill=(120, 200, 255, 26 + int(12 * pulse)))
+        cv.circle((cx, cy + 20), 62 + 4 * pulse, fill=(120, 200, 255, 34 + int(12 * pulse)))
+
+        def P(dx: float, dy: float) -> tuple:
+            return cx + dx * k, cy + dy * k
+
+        crown = [P(-150, -50), P(-90, -125), P(90, -125), P(150, -50)]
+        apex, il, ir = P(0, 175), P(-40, -50), P(40, -50)
+        cv.poly(crown + [apex], (96, 205, 255))
+        cv.poly([crown[0], crown[1], il], (170, 235, 255))
+        cv.poly([crown[1], crown[2], ir, il], (210, 248, 255))
+        cv.poly([crown[2], crown[3], ir], (130, 215, 255))
+        cv.poly([crown[0], il, apex], (60, 160, 235))
+        cv.poly([il, ir, apex], (110, 195, 250))
+        cv.poly([ir, crown[3], apex], (46, 130, 215))
+        cv.line(crown + [apex, crown[0]], (255, 255, 255, 200), 2)
+        cv.line([il, apex, ir], (255, 255, 255, 140), 2)
+        cv.line([crown[0], crown[3]], (255, 255, 255, 140), 2)
+        sparkle(cv, cx - 22, cy - 40, 15 * clamp(0.5 + 0.7 * math.sin(2 * math.pi * (t + 0.15))), 255)
+
+        # заголовок с бликом
+        txy = (188, 64)
+        cv.text(txy, "PREMIUM", 62, GOLD, True, "lm")
+        px = 170 + (t / 0.7) * 330 if t < 0.7 else -999
+        tm = Image.new("L", cv.img.size, 0)
+        ImageDraw.Draw(tm).text((txy[0] * S, txy[1] * S), "PREMIUM", font=cv.font(62, True), fill=255, anchor="lm")
+        bm = Image.new("L", cv.img.size, 0)
+        ImageDraw.Draw(bm).polygon([(v[0] * S, v[1] * S) for v in
+                                    [(px, 0), (px + 46, 0), (px + 16, H), (px - 30, H)]], fill=220)
+        cv.img.paste((255, 250, 225), mask=ImageChops.multiply(tm, bm))
+        cv.text((190, 116), "Claude Opus и все модели ИИ", 21, WHITE, True, "lm")
+
+        fade_out = clamp((t - 0.88) / 0.1)
+        # плашки с преимуществами
+        for i, label in enumerate(feats):
+            p = clamp((t - (0.04 + i * 0.07)) / 0.09)
+            p = 1 - (1 - p) ** 3
+            af = p * (1 - fade_out)
+            if af <= 0.01:
+                continue
+            col, row = i % 2, i // 2
+            x0 = 30 + col * 302 + (1 - p) * (-34 if col == 0 else 34)
+            y0 = 160 + row * 46
+            cv.rr((x0, y0, x0 + 278, y0 + 38), 19, (255, 255, 255, int(40 * af)), (255, 255, 255, int(125 * af)), 1)
+            cv.circle((x0 + 21, y0 + 19), 9, fill=(255, 196, 40, int(255 * af)))
+            cv.line([(x0 + 16.5, y0 + 19.5), (x0 + 20, y0 + 23), (x0 + 26, y0 + 15)], (60, 35, 0, int(255 * af)), 2)
+            cv.text((x0 + 38, y0 + 19), label, 16, (255, 255, 255, int(255 * af)), True, "lm")
+
+        # цена внизу — пульсирует
+        pp = clamp((t - 0.47) / 0.08)
+        af = pp * (1 - fade_out)
+        if af > 0.01:
+            beat = 1 + 0.035 * math.sin(2 * math.pi * t * 2)
+            w = (cv.tw(price, 22, True) + 80) * beat
+            hh = 42 * beat
+            cx2, cy2 = 320, 322
+            cv.rr((cx2 - w / 2 - 7, cy2 - hh / 2 - 7, cx2 + w / 2 + 7, cy2 + hh / 2 + 7), hh / 2 + 7, (255, 196, 40, int(55 * af)))
+            cv.rr((cx2 - w / 2, cy2 - hh / 2, cx2 + w / 2, cy2 + hh / 2), hh / 2, (255, 196, 40, int(255 * af)))
+            cv.star(cx2 - w / 2 + 28, cy2, 11, (150, 90, 0, int(255 * af)))
+            cv.text((cx2 + 12, cy2), price, 22, (60, 35, 0, int(255 * af)), True, "mm")
+        frames.append(cv.img.resize((W, H), Image.LANCZOS))
+
+    mont = Image.new("RGB", (W, H * 4))
+    for j, idx in enumerate((0, N // 4 + 4, N // 2, N * 3 // 4)):
+        mont.paste(frames[idx], (0, j * H))
+    pal = mont.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
+    q = [fr.quantize(palette=pal, dither=Image.Dither.NONE) for fr in frames]
+    buf = io.BytesIO()
+    q[0].save(buf, "GIF", save_all=True, append_images=q[1:], duration=75, loop=0, optimize=False, disposal=1)
+    return buf.getvalue()
+
+
 # ---------- 💎 Кнопки меню Premium, обучение с картинками, реклама подписки ----------
 # Переменные: PROMO_ENABLED=1 (0 — выключить рекламу), PROMO_HOURS="12,19" (часы показа по ADMIN_TZ, 2 раза в день),
 # PROMO_ALL=0 (1 — слать и тем, у кого Premium уже есть), PROMO_OPTOUT=1 (кнопка «не показывать рекламу»).
@@ -3653,8 +3782,9 @@ BTN_PROV = "🧠 Провайдеры"
 BTN_PERSONA = "🎭 Характер ИИ"
 BTN_USAGE = "📈 Мой расход"
 BTN_REF = "🤝 Пригласить друзей"
+BTN_MEM = "🧠 Память ИИ"
 BTN_TUT = "📖 Обучение"
-PREM_MENU_BTNS = {BTN_OPUS, BTN_PROV, BTN_PERSONA, BTN_USAGE, BTN_REF}
+PREM_MENU_BTNS = {BTN_OPUS, BTN_PROV, BTN_PERSONA, BTN_USAGE, BTN_REF, BTN_MEM}
 
 PROMO_ENABLED = os.getenv("PROMO_ENABLED", "1") == "1"
 PROMO_HOURS = sorted({int(x) for x in os.getenv("PROMO_HOURS", "12,19").replace(" ", "").split(",")
@@ -3723,7 +3853,8 @@ async def on_prem_menu_btn(m: Message) -> None:
     if t == BTN_REF:
         await on_ref(m)
         return
-    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: providers_view, BTN_PERSONA: persona_view}[t](uid)
+    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: providers_view, BTN_PERSONA: persona_view,
+                BTN_MEM: mem_view}[t](uid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -3856,7 +3987,12 @@ def ad_text(variant: int) -> str:
         ("🎭 <b>ИИ, который отвечает как тебе удобно</b>\n\n"
          "Свой характер ИИ (учитель, друг, редактор — или твой текст), выбор любой модели, "
          "Claude Opus и запасная модель, если основная не ответила."),
-    ][variant % 3]
+        ("🪄 <b>Команды, которых нет у остальных</b>\n\n"
+         "📝 <code>.итог</code> — что обсуждали в чате, за секунду\n"
+         "🌍 <code>.перевод</code> — перевод на лету\n"
+         "🎭 <code>.тон дерзко</code> — перепишет твоё сообщение в нужном тоне\n"
+         "🧠 Память: ИИ знает факты о тебе и пишет за тебя как ты"),
+    ][variant % 4]
     return body + f"\n\n💰 {plans}\nОплата — Telegram Stars ⭐"
 
 
@@ -3927,7 +4063,7 @@ def promo_recipients() -> list[int]:
 
 async def send_promo_round() -> None:
     p = promo_state()
-    variant = p["n"] % 3
+    variant = p["n"] % 4
     p["n"] += 1
     ids = promo_recipients()
     ok = 0
@@ -4010,6 +4146,350 @@ async def on_adtest(m: Message, command: CommandObject) -> None:
     await send_ad(m.from_user.id, int(arg) if arg.isdigit() else 0)
     await m.answer(f"Тест рекламы. Рассылка: {', '.join(f'{h}:00' for h in PROMO_HOURS)} "
                    f"({'включена' if PROMO_ENABLED else 'выключена'}), получателей сейчас: {len(promo_recipients())}.")
+
+
+# ----- 📣 Анимированная реклама Premium: кнопка в админ-панели (Premium → Отправить рекламу) -----
+_anim_cache: dict = {"key": None, "bytes": None, "fid": None}
+_anim_lock: "asyncio.Lock | None" = None
+AD_EFFECT_ID = "5046509860389126442"      # эффект сообщения 🎉 (только в личных чатах)
+_ad_effect_ok = True                      # сбросится в False, если Telegram/aiogram эффект не принял
+_ad_running = False
+
+
+def ad2_text() -> str:
+    plans = "  ·  ".join(f"{d} дн. — <b>{st}⭐</b>" for d, st in PREMIUM_PLANS)
+    trial = f"\n🎁 Пробный период — {PREMIUM_TRIAL_DAYS} дн. бесплатно" if PREMIUM_TRIAL_DAYS > 0 else ""
+    return ("💎 <b>Premium — ИИ без границ</b>\n\n"
+            "♾ Без лимита запросов\n"
+            "🧠 Claude Opus, GPT, Gemini, DeepSeek — модель выбираешь сам\n"
+            "🎭 Свой характер ИИ и память о тебе\n"
+            "🪄 <code>.итог</code> · <code>.перевод</code> · <code>.тон</code> — в любом чате\n\n"
+            f"💰 {plans}{trial}")
+
+
+async def _anim_media():
+    """Анимация: file_id из кэша, иначе рисуем GIF (один раз на набор цен). None — графика недоступна."""
+    global _anim_lock
+    key = (tuple(PREMIUM_PLANS), PREMIUM_TRIAL_DAYS)
+    if _anim_cache["key"] != key:                     # цены поменяли — старую картинку выбрасываем
+        _anim_cache.update(key=key, bytes=None, fid=None)
+    if _anim_cache["fid"]:
+        return _anim_cache["fid"]
+    if not gfx_ready():
+        return None
+    if _anim_lock is None:
+        _anim_lock = asyncio.Lock()
+    async with _anim_lock:
+        if _anim_cache["bytes"] is None:
+            try:
+                data = await asyncio.to_thread(make_premium_anim)
+            except Exception as e:
+                print("Реклама: не удалось нарисовать анимацию:", e)
+                data = b""
+            if _anim_cache["key"] == key:
+                _anim_cache["bytes"] = data
+    data = _anim_cache["bytes"]
+    return BufferedInputFile(data, filename="premium.gif") if data else None
+
+
+async def send_ad_anim(uid: int, optout_btn: bool = True) -> bool:
+    global _ad_effect_ok
+    text, kb = ad2_text(), ad_kb(uid, optout_btn)
+    for _ in range(4):
+        media = await _anim_media()
+        extra = {"message_effect_id": AD_EFFECT_ID} if _ad_effect_ok else {}
+        try:
+            if media:
+                msg = await bot.send_animation(uid, media, caption=text, reply_markup=kb,
+                                               parse_mode="HTML", **extra)
+                if not _anim_cache["fid"] and msg.animation:
+                    _anim_cache["fid"] = msg.animation.file_id
+            else:
+                await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML", **extra)
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:                # заблокировал бота — больше не пишем
+            p = promo_state()
+            if uid not in p["blocked"]:
+                p["blocked"].append(uid)
+            return False
+        except (TelegramBadRequest, TypeError) as e:
+            if extra:                                  # эффект не поддерживается — шлём без него
+                _ad_effect_ok = False
+            elif _anim_cache["fid"]:                   # file_id устарел — зальём GIF заново
+                _anim_cache["fid"] = None
+            else:
+                print("Реклама: ошибка отправки", uid, e)
+                return False
+        except Exception as e:
+            print("Реклама: ошибка отправки", uid, e)
+            return False
+    return False
+
+
+def ad_audience(aud: str) -> list[int]:
+    """free — те, у кого нет Premium; all — все. Отказавшиеся от рекламы (/ads) и заблокировавшие бота пропускаются."""
+    if "all" in restrictions.get("global", []):       # тех. режим
+        return []
+    p = promo_state()
+    skip = set(p["optout"]) | set(p["blocked"])
+    return [u for u in audience("a")
+            if u > 0 and u not in skip and not is_panel_admin(u) and (aud == "all" or not is_premium(u))]
+
+
+async def run_ad_broadcast(admin_id: int, ids: list[int]) -> None:
+    global _ad_running
+    _ad_running = True
+    ok = 0
+    try:
+        for uid in ids:
+            if await send_ad_anim(uid):
+                ok += 1
+            await asyncio.sleep(BC_DELAY)
+        p = promo_state()
+        p["sent"] += ok
+        p["last"] = {"ts": time.time(), "ok": ok, "total": len(ids)}
+        _save_premium()
+    finally:
+        _ad_running = False
+    await _dm(admin_id, f"📣 Реклама отправлена\n✅ Доставлено: {ok}\n❌ Не доставлено: {len(ids) - ok}")
+
+
+
+
+# ---------- 💎 Премиум-функции: .итог, .перевод, .тон и память ИИ ----------
+AI_SYSTEM_SUMMARY = (
+    "Ты помощник, который читает личную переписку владельца аккаунта («Я») с собеседником. "
+    "Сделай короткий итог: о чём говорили, о чём договорились, чего ждёт собеседник и что стоит ответить. "
+    "Формат: 3–6 коротких пунктов через дефис, без вступлений и Markdown. Пиши на языке переписки."
+)
+
+
+def _owner_name_fact_hint() -> str:
+    return "Не выдумывай факты, которых нет в переписке."
+
+
+def _convo(lines) -> str:
+    return "\n".join(f"{'Я' if who == 'me' else 'Собеседник'}: {t}" for who, t in lines)
+
+
+async def _owner_dm(m: Message, owner_id: int, head: str, answer: str) -> None:
+    """Результат видит только владелец (в чате с ботом). Не вышло — показываем в чате на 20 секунд."""
+    conn_id = m.business_connection_id
+    text, ents = tag_plain(answer, head)
+    try:
+        for i, part in enumerate(split_text(text)):
+            await bot.send_message(owner_id, part, entities=ents if i == 0 else None, parse_mode=None)
+    except Exception as e:
+        print("Premium: не удалось отправить владельцу:", e)
+        sent = await bot.send_message(m.chat.id, answer[:4000], business_connection_id=conn_id)
+        mark_touched(conn_id, sent.message_id)
+        asyncio.create_task(delete_later(conn_id, sent.message_id, 20))
+
+
+async def _dm_notice(owner_id: int, text: str) -> None:
+    with contextlib.suppress(Exception):
+        await bot.send_message(owner_id, text)
+
+
+async def summary_cmd(m: Message, owner_id: int) -> None:
+    """.итог [на что обратить внимание] — ИИ пересказывает переписку; видишь только ты."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    await delete_msg(conn_id, m.message_id, chat_id)
+    lines = list(long_history[(conn_id, chat_id)])
+    if len(lines) < 3:
+        await _dm_notice(owner_id, "⚠️ Для итога мало сообщений: я вижу только то, что написано после подключения бота.")
+        return
+    extra = cmd_arg(m)
+    prompt = (f"Переписка ({len(lines)} последних сообщений):\n{_convo(lines)[-12000:]}"
+              + (f"\n\nОбрати особое внимание: {extra}" if extra else "") + "\n\n" + _owner_name_fact_hint())
+    answer = await ask_ai([{"role": "user", "content": prompt}], AI_SYSTEM_SUMMARY, uid=owner_id)
+    await _owner_dm(m, owner_id, f"📝 Итог переписки ({m.chat.full_name or 'собеседник'}, {len(lines)} сообщ.):\n\n", answer)
+
+
+async def translate_cmd(m: Message, owner_id: int) -> None:
+    """.перевод [язык] — ответом на чужое сообщение: перевод придёт тебе в чат с ботом.
+    .перевод язык текст (или ответом на своё сообщение) — переведённый текст отправится собеседнику."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    arg, r = cmd_arg(m), m.reply_to_message
+    own_reply = bool(r and r.from_user and r.from_user.id == owner_id and (r.text or r.caption))
+    words = arg.split(maxsplit=1)
+    outgoing = own_reply or (not r and len(words) >= 2)
+    if outgoing:
+        if own_reply:
+            lang, text = arg or "английский", (r.text or r.caption)
+        else:
+            lang, text = words[0], words[1]
+        msg_id = await replace_text(m, "🌍 Перевожу...")
+        out = await ask_ai([{"role": "user", "content": text[:3000]}],
+                           f"Ты переводчик. Переведи текст на язык: {lang}. Верни только перевод, без пояснений и "
+                           "кавычек, сохрани тон и смайлики.", uid=owner_id)
+        if out.startswith("⚠️"):
+            mid = await set_text(conn_id, chat_id, msg_id, out[:200])
+            asyncio.create_task(delete_later(conn_id, mid, 6))
+            return
+        await set_text(conn_id, chat_id, msg_id, out.strip()[:4000])
+        return
+    await delete_msg(conn_id, m.message_id, chat_id)
+    target = source_text(m) if r else ""
+    if not target:
+        target = next((t for who, t in reversed(long_history[(conn_id, chat_id)]) if who == "them"), "")
+    lang = arg if (arg and r) or (arg and len(words) == 1) else "русский"
+    if not target:
+        await _dm_notice(owner_id, "⚠️ Нечего переводить: напиши .перевод ответом на сообщение")
+        return
+    out = await ask_ai([{"role": "user", "content": target[:3000]}],
+                       f"Ты переводчик. Переведи текст на язык: {lang}. Верни только перевод, без пояснений.",
+                       uid=owner_id)
+    await _owner_dm(m, owner_id, f"🌍 Перевод ({m.chat.full_name or 'собеседник'}) → {lang}:\n\n«{target[:300]}»\n\n", out)
+
+
+TONE_HINT = "⚠️ Укажи тон: .тон вежливо / дерзко / смешно / строго / тепло / кратко / деловой"
+
+
+async def tone_cmd(m: Message, owner_id: int) -> None:
+    """.тон стиль — переписывает твоё последнее сообщение (или то, на которое ответил) в нужном тоне."""
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    style, r = cmd_arg(m), m.reply_to_message
+    if not style:
+        await temp_notice(m, TONE_HINT, 7)
+        return
+    if r and r.from_user and r.from_user.id == owner_id and (r.text or r.caption):
+        target_id, original = r.message_id, (r.text or r.caption)
+    elif not r and (conn_id, chat_id) in last_own:
+        target_id, original = last_own[(conn_id, chat_id)]
+    else:
+        await temp_notice(m, "⚠️ Нечего переписывать: ответь на своё сообщение или напиши .тон после него", 6)
+        return
+    status_id = await replace_text(m, "🎭 Меняю тон...")
+    new = await ask_ai([{"role": "user", "content": original[:3500]}],
+                       f"Перепиши сообщение пользователя в тоне: {style}. Сохрани смысл и язык, ничего не добавляй "
+                       "от себя. Верни только новый текст сообщения, без кавычек и пояснений.", uid=owner_id)
+    if new.startswith("⚠️"):
+        mid = await set_text(conn_id, chat_id, status_id, new[:200])
+        asyncio.create_task(delete_later(conn_id, mid, 6))
+        return
+    new = new.strip().strip('"«»')
+    mark_touched(conn_id, target_id)
+    msg_cache.pop((conn_id, chat_id, target_id), None)
+    try:
+        await bot.edit_message_text(text=new[:4096], business_connection_id=conn_id,
+                                    chat_id=chat_id, message_id=target_id)
+        last_own[(conn_id, chat_id)] = (target_id, new)
+        await delete_msg(conn_id, status_id, chat_id)
+    except Exception as e:
+        print("Ошибка .тон:", e)
+        mid = await set_text(conn_id, chat_id, status_id, "⚠️ Не удалось изменить сообщение")
+        asyncio.create_task(delete_later(conn_id, mid, 5))
+
+
+async def premium_biz_cmd(m: Message, first: str) -> None:
+    owner_id = await get_owner_id(m.business_connection_id)
+    if not has_full_ai(owner_id):
+        await temp_notice(m, f"🔒 {first} — функция Premium. Подписка: открой бота и нажми «💎 Premium»", 7)
+        return
+    try:
+        if first in SUMMARY_CMDS:
+            await summary_cmd(m, owner_id)
+        elif first in TRANSLATE_CMDS:
+            await translate_cmd(m, owner_id)
+        else:
+            await tone_cmd(m, owner_id)
+    except Exception as e:
+        print("Ошибка Premium-команды", first, e)
+
+
+# ----- 🧠 Память ИИ: факты о тебе, которые бот учитывает в чате и в .ии -----
+MEM_MAX = 20
+MEM_LEN = 200
+
+
+def mem_list(uid: int) -> list[str]:
+    return premium.setdefault("memory", {}).setdefault(str(uid), [])
+
+
+def memory_block(uid: int | None) -> str:
+    if not uid or not has_full_ai(uid):
+        return ""
+    facts = premium.get("memory", {}).get(str(uid), [])
+    if not facts:
+        return ""
+    return ("\n\nФакты о владельце (учитывай их, но не упоминай без нужды):\n"
+            + "\n".join(f"- {f}" for f in facts))
+
+
+def mem_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    facts = premium.get("memory", {}).get(str(uid), [])
+    body = "\n".join(f"{i}. {html_escape(f)}" for i, f in enumerate(facts, 1)) or "Пока пусто."
+    text = ("🧠 <b>Память ИИ</b>\n\nЯ учитываю эти факты в ответах тебе и когда пишу за тебя через <code>.ии</code>.\n\n"
+            f"{body}\n\nДобавить: <code>/remember я живу в Киеве, работаю дизайнером</code>\n"
+            f"Забыть: <code>/forget 2</code> или <code>/forget all</code> (максимум {MEM_MAX} фактов)")
+    rows = [[btn("🗑 Очистить память", "mem:clear")]] if facts else []
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _need_premium(m: Message) -> bool:
+    if has_full_ai(m.from_user.id):
+        return False
+    text, kb = premium_view(m.from_user.id)
+    await m.answer("🔒 Память ИИ — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
+    return True
+
+
+@dp.message(Command("remember", "запомни"), F.chat.type == "private")
+async def on_remember(m: Message, command: CommandObject) -> None:
+    if await _need_premium(m):
+        return
+    fact = " ".join((command.args or "").split())
+    if not fact:
+        await m.answer("🧠 Напиши факт так: /remember я живу в Киеве, работаю дизайнером")
+        return
+    facts = mem_list(m.from_user.id)
+    if len(facts) >= MEM_MAX:
+        await m.answer(f"🧠 Память заполнена ({MEM_MAX}). Удали лишнее: /forget номер")
+        return
+    facts.append(fact[:MEM_LEN])
+    _save_premium()
+    await m.answer(f"✅ Запомнил ({len(facts)}/{MEM_MAX}). Список: /memory")
+
+
+@dp.message(Command("memory", "память"), F.chat.type == "private")
+async def on_memory(m: Message) -> None:
+    if await _need_premium(m):
+        return
+    text, kb = mem_view(m.from_user.id)
+    await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(Command("forget", "забудь"), F.chat.type == "private")
+async def on_forget(m: Message, command: CommandObject) -> None:
+    if await _need_premium(m):
+        return
+    arg = (command.args or "").strip().lower()
+    facts = mem_list(m.from_user.id)
+    if arg in ("all", "все", "всё"):
+        facts.clear()
+        note = "🧹 Память очищена."
+    elif arg.isdigit() and 1 <= int(arg) <= len(facts):
+        note = f"🗑 Забыл: {facts.pop(int(arg) - 1)}"
+    else:
+        await m.answer("Напиши /forget номер или /forget all. Список: /memory")
+        return
+    _save_premium()
+    await m.answer(note)
+
+
+@dp.callback_query(F.data == "mem:clear")
+async def on_mem_clear(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    if cq.message is None or not has_full_ai(uid):
+        await cq.answer("Нужен Premium", show_alert=True)
+        return
+    mem_list(uid).clear()
+    _save_premium()
+    await edit_panel(cq, *mem_view(uid))
+    await cq.answer("Память очищена")
 
 
 def cancel_kb() -> InlineKeyboardMarkup:
@@ -5227,7 +5707,18 @@ START_SECTIONS: dict[str, tuple[str, str]] = {
         "🖼 Фото с подписью — отредактирую по описанию\n"
         "/new — начать разговор заново")),
 }
-START_ORDER = ["connect", "chat", "ai", "inline", "code", "create", "mute", "fun", "useful"]
+START_SECTIONS["premium"] = ("💎 Для Premium", (
+    "💎 <b>Команды Premium</b>\n\n"
+    "<code>.итог</code> — ИИ пересказывает переписку (видишь только ты). "
+    "<code>.итог про цену</code> — с акцентом\n"
+    "<code>.перевод</code> ответом на сообщение — перевод придёт сюда. "
+    "<code>.перевод en привет</code> — отправит перевод собеседнику\n"
+    "<code>.тон вежливо</code> — перепишет твоё последнее сообщение (или то, на которое ответил) в нужном тоне: "
+    "вежливо, дерзко, смешно, строго, тепло, кратко\n\n"
+    "🧠 <b>Память ИИ</b>: <code>/remember текст</code> — ИИ знает факты о тебе и учитывает их в чате и в "
+    "<code>.ии</code>. Список — /memory, забыть — /forget\n\n"
+    "Подписка: /premium"))
+START_ORDER = ["connect", "chat", "premium", "ai", "inline", "code", "create", "mute", "fun", "useful"]
 
 
 def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -5307,7 +5798,7 @@ async def on_admin_input(m: Message) -> None:
     mode = admin_wait.pop(admin_id)
     kind = mode[0]
     need = {"find": "users", "msg": "msg", "bc": "bc", "cert": "joke"}.get(kind)
-    if (kind in ("addadm", "oxl", "oxu", "oxs", "prg", "prx", "prc") and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
+    if (kind in ("addadm", "oxl", "oxu", "oxs", "prg", "prx", "prc", "ppe", "ppa", "ppt", "ppf") and not is_main(admin_id)) or (need and not has_perm(admin_id, need)):
         await m.answer("⛔ Нет доступа к этому разделу")
         return
 
@@ -5367,6 +5858,40 @@ async def on_admin_input(m: Message) -> None:
             await m.answer(note, reply_markup=cancel_kb())
             return
         text, kb = await premium_admin_view()
+        await m.answer(note + "\n\n" + text, reply_markup=kb, parse_mode="HTML")
+
+    elif kind in ("ppe", "ppa", "ppt", "ppf"):
+        nums = [int(x) for x in re.findall(r"\d+", m.text)]
+        ok, note = False, "🤷 Не понял формат. Попробуй ещё раз или нажми «Отмена»."
+        if kind in ("ppe", "ppa"):
+            if len(nums) >= 2 and 0 < nums[0] <= 3650 and 0 < nums[1] <= 10000:
+                days_, stars_ = nums[0], nums[1]
+                plans_ = list(PREMIUM_PLANS)
+                if kind == "ppe" and mode[1] < len(plans_):
+                    plans_[mode[1]] = (days_, stars_)
+                else:
+                    plans_.append((days_, stars_))
+                merged_ = sorted(dict(plans_).items())          # тариф с тем же сроком заменяется
+                if len(merged_) > PLANS_MAX:
+                    note = f"⚠️ Максимум тарифов — {PLANS_MAX}. Удали лишний и добавь снова."
+                else:
+                    set_premium_setting("plans", [list(x) for x in merged_])
+                    ok, note = True, f"✅ Тариф сохранён: {days_} дн. — {stars_}⭐"
+            else:
+                note = ("🤷 Нужны два числа: дни и цена в Stars, например <code>30 300</code> "
+                        "(дни 1–3650, цена 1–10000).")
+        else:
+            if nums and 0 <= nums[0] <= 365:
+                set_premium_setting("trial" if kind == "ppt" else "ref", nums[0])
+                what_ = "Пробный период" if kind == "ppt" else "Бонус за друга"
+                ok, note = True, f"✅ {what_}: {nums[0]} дн." + (" (выключен)" if nums[0] == 0 else "")
+            else:
+                note = "🤷 Отправь число дней от 0 до 365 (0 — выключить)."
+        if not ok:
+            admin_wait[admin_id] = mode
+            await m.answer(note, reply_markup=cancel_kb(), parse_mode="HTML")
+            return
+        text, kb = pricing_view()
         await m.answer(note + "\n\n" + text, reply_markup=kb, parse_mode="HTML")
 
     elif kind in ("oxl", "oxu", "oxs"):
@@ -5476,7 +6001,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
     if act in ("ads", "ada", "adn", "ap", "apt", "apall", "apnone", "adr", "adrgo",
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
                "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
-               "pa", "pag", "pax", "pac"):
+               "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
+               "adv", "advt", "advc", "advgo"):
         need = "main"
     elif act in ("ul", "find") or (act == "u" and arg != "g"):
         need = "users"
@@ -5669,6 +6195,83 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             "pac": "🎟 Отправь <code>КОД дни использований</code>, например <code>FRIEND 7 10</code>.",
         }[act]
         await edit_panel(cq, prompt, cancel_kb())
+
+    elif act == "pp":
+        await show(pricing_view())
+
+    elif act in ("ppe", "ppa", "ppt", "ppf"):
+        if act == "ppe" and not (arg.isdigit() and int(arg) < len(PREMIUM_PLANS)):
+            notice = "Тариф не найден"
+            await show(pricing_view())
+        else:
+            if act == "ppe":
+                admin_wait[admin_id] = (act, int(arg))
+                d_, s_ = PREMIUM_PLANS[int(arg)]
+                prompt = (f"✏️ Тариф сейчас: {d_} дн. — {s_}⭐\n"
+                          "Отправь новые <code>дни цена</code>, например <code>30 250</code>.")
+            else:
+                admin_wait[admin_id] = (act,)
+                prompt = {
+                    "ppa": "➕ Отправь <code>дни цена</code> нового тарифа (цена в Stars), например <code>14 180</code>.",
+                    "ppt": f"🎁 Пробный период сейчас: {PREMIUM_TRIAL_DAYS} дн.\nОтправь число дней (0 — выключить).",
+                    "ppf": f"🤝 Бонус за друга сейчас: {REF_DAYS} дн. (каждому).\nОтправь число дней (0 — выключить).",
+                }[act]
+            await edit_panel(cq, prompt, cancel_kb())
+
+    elif act == "ppd":
+        if len(PREMIUM_PLANS) <= 1:
+            notice = "Должен остаться хотя бы один тариф"
+        elif arg.isdigit() and int(arg) < len(PREMIUM_PLANS):
+            plans_ = list(PREMIUM_PLANS)
+            gone_ = plans_.pop(int(arg))
+            set_premium_setting("plans", [list(x) for x in plans_])
+            notice = f"Удалён тариф {gone_[0]} дн."
+        await show(pricing_view())
+
+    elif act == "ppr":
+        reset_premium_settings()
+        notice = "Вернул стандартные цены и сроки"
+        await show(pricing_view())
+
+    elif act == "adv":
+        await edit_panel(
+            cq, "📣 <b>Реклама Premium</b>\n\nАнимированное сообщение с главными преимуществами, "
+                "актуальными ценами и кнопками покупки. Цены подтягиваются из раздела «Цены и сроки». "
+                "Тем, кто отключил рекламу (/ads) или заблокировал бота, не отправляется.",
+            InlineKeyboardMarkup(inline_keyboard=[
+                [btn("👁 Показать мне (тест)", "adm:advt")],
+                [btn(f"🆓 Тем, у кого нет Premium ({len(ad_audience('free'))})", "adm:advc:free")],
+                [btn(f"👥 Всем ({len(ad_audience('all'))})", "adm:advc:all")],
+                [btn("⬅️ К Premium", "adm:pa")]]))
+
+    elif act == "advt":
+        await cq.answer("⏳ Готовлю анимацию…")
+        answered = True
+        if not await send_ad_anim(admin_id, optout_btn=False):
+            await _dm(admin_id, "⚠️ Не удалось отправить тест рекламы, подробности в логах.")
+
+    elif act == "advc":
+        if arg not in ("free", "all"):
+            notice = "Не понял аудиторию"
+        elif _ad_running:
+            notice = "Рассылка рекламы уже идёт"
+        else:
+            who_ = "тем, у кого нет Premium" if arg == "free" else "всем"
+            await edit_panel(
+                cq, f"📣 Отправить рекламу {who_}?\nПолучателей: <b>{len(ad_audience(arg))}</b>",
+                InlineKeyboardMarkup(inline_keyboard=[
+                    [btn("✅ Отправить", f"adm:advgo:{arg}"), btn("❌ Отмена", "adm:adv")]]))
+
+    elif act == "advgo":
+        if arg not in ("free", "all"):
+            notice = "Не понял аудиторию"
+        elif _ad_running:
+            notice = "Рассылка рекламы уже идёт"
+        else:
+            ids_ = ad_audience(arg)
+            asyncio.create_task(run_ad_broadcast(admin_id, ids_))
+            await edit_panel(cq, f"📣 Реклама отправляется ({len(ids_)} получателей). Пришлю отчёт, когда закончу.",
+                             InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ К Premium", "adm:pa")]]))
 
     elif act in ("ox", "oxr"):
         if act == "oxr":
@@ -6217,6 +6820,10 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         "• 🏷 Перед ответом видно, какая модель отвечает\n"
         "• 📈 Расход и лимиты — /usage\n"
         "• 🔘 Кнопки меню внизу: лимит Claude, провайдеры, характер ИИ\n"
+        "• 📝 <code>.итог</code> — ИИ пересказывает переписку в любом чате (видишь только ты)\n"
+        "• 🌍 <code>.перевод</code> — перевод сообщений собеседника и твоих\n"
+        "• 🎭 <code>.тон дерзко</code> — переписывает твоё сообщение в нужном тоне\n"
+        "• 🧠 Память ИИ: /remember — ИИ знает факты о тебе, в том числе когда пишет за тебя (<code>.ии</code>)\n"
         + (f"• 🤝 Приглашай друзей: +{REF_DAYS} дн. каждому — /ref\n" if REF_DAYS > 0 else "")
         + "• 🎟 Промокоды — /promo КОД · 🔔 напоминание о продлении\n\n"
         "Оплата — Telegram Stars ⭐")
@@ -6451,12 +7058,13 @@ async def premium_admin_view() -> tuple[str, InlineKeyboardMarkup]:
               for c, v in p["promos"].items()]
     text = (f"💎 <b>Premium</b>\n\nАктивных подписок: <b>{len(active)}</b> · пробный период брали: <b>{len(p['trial_used'])}</b>\n"
             f"Оплат: <b>{len(p['payments'])}</b> на <b>{stars}⭐</b>\n"
-            f"Тарифы: {', '.join(f'{d} дн. = {s}⭐' for d, s in PREMIUM_PLANS)}\n\n"
+            f"Тарифы: {', '.join(f'{d} дн. = {s}⭐' for d, s in PREMIUM_PLANS)} · пробный период: {PREMIUM_TRIAL_DAYS} дн.\n\n"
             + ("<b>Подписчики:</b>\n" + "\n".join(lines) if lines else "Активных подписчиков нет")
             + ("\n\n<b>Последние оплаты:</b>\n" + "\n".join(last) if last else "")
             + ("\n\n<b>Промокоды:</b>\n" + "\n".join(promos[-10:]) if promos else ""))
     kb = [[btn("➕ Выдать дни", "adm:pag"), btn("❌ Отозвать", "adm:pax")],
-          [btn("🎟 Создать промокод", "adm:pac"), btn("🔄 Обновить", "adm:pa")],
+          [btn("🎟 Создать промокод", "adm:pac"), btn("💰 Цены и сроки", "adm:pp")],
+          [btn("📣 Отправить рекламу", "adm:adv"), btn("🔄 Обновить", "adm:pa")],
           [btn("⬅️ В меню", "adm:menu")]]
     return text, InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -6468,6 +7076,68 @@ PREMIUM_HISTORY_MULT = 3                      # Premium помнит в 3 раз
 REF_DAYS = int(os.getenv("REF_DAYS", "3") or 0)       # дней Premium за приглашённого (обоим)
 REF_MAX = int(os.getenv("REF_MAX", "10") or 10)       # сколько приглашений засчитываем одному человеку
 PERSONA_MAX = 500
+
+# ---------- ⚙️ Цены и сроки Premium: меняются из админ-панели (Premium → Цены и сроки) ----------
+# Значения лежат в premium.json (и в резервной копии в Telegram) и действуют поверх переменных окружения.
+ENV_PREMIUM_DEFAULTS = {"plans": list(PREMIUM_PLANS), "trial": PREMIUM_TRIAL_DAYS, "ref": REF_DAYS}
+PLANS_MAX = 6
+
+
+def apply_premium_settings() -> None:
+    global PREMIUM_TRIAL_DAYS, REF_DAYS
+    s = premium.get("settings")
+    if not isinstance(s, dict):
+        return
+    plans = []
+    for it in s.get("plans") or []:
+        try:
+            d, st = int(it[0]), int(it[1])
+        except Exception:
+            continue
+        if 0 < d <= 3650 and 0 < st <= 10000:
+            plans.append((d, st))
+    if plans:
+        PREMIUM_PLANS[:] = sorted(dict(plans).items())
+    if isinstance(s.get("trial"), int) and 0 <= s["trial"] <= 365:
+        PREMIUM_TRIAL_DAYS = s["trial"]
+    if isinstance(s.get("ref"), int) and 0 <= s["ref"] <= 365:
+        REF_DAYS = s["ref"]
+
+
+def set_premium_setting(key: str, value) -> None:
+    premium.setdefault("settings", {})[key] = value
+    apply_premium_settings()
+    _save_premium()
+
+
+def reset_premium_settings() -> None:
+    global PREMIUM_TRIAL_DAYS, REF_DAYS
+    premium.pop("settings", None)
+    PREMIUM_PLANS[:] = ENV_PREMIUM_DEFAULTS["plans"]
+    PREMIUM_TRIAL_DAYS = ENV_PREMIUM_DEFAULTS["trial"]
+    REF_DAYS = ENV_PREMIUM_DEFAULTS["ref"]
+    _save_premium()
+
+
+apply_premium_settings()
+
+
+def pricing_view() -> tuple[str, InlineKeyboardMarkup]:
+    off = " (выключен)"
+    text = ("💰 <b>Цены и сроки Premium</b>\n\n<b>Тарифы</b> (срок → цена в Telegram Stars):\n"
+            + "\n".join(f"{i}. {d} дн. — <b>{st}⭐</b>" for i, (d, st) in enumerate(PREMIUM_PLANS, 1))
+            + f"\n\n🎁 Пробный период: <b>{PREMIUM_TRIAL_DAYS} дн.</b>{off if PREMIUM_TRIAL_DAYS <= 0 else ''}"
+            + f"\n🤝 Бонус за приглашённого друга: <b>{REF_DAYS} дн.</b>{off if REF_DAYS <= 0 else ''}"
+            + "\n\nИзменения действуют сразу: меню Premium, реклама и новые счета берут новые значения. "
+              "Счета, выставленные по старой цене, оплатить уже не получится — человек откроет /premium заново.")
+    rows = [[btn(f"✏️ {d} дн. — {st}⭐", f"adm:ppe:{i}"), btn("🗑", f"adm:ppd:{i}")]
+            for i, (d, st) in enumerate(PREMIUM_PLANS)]
+    if len(PREMIUM_PLANS) < PLANS_MAX:
+        rows.append([btn("➕ Добавить тариф", "adm:ppa")])
+    rows.append([btn("🎁 Пробный период", "adm:ppt"), btn("🤝 Бонус за друга", "adm:ppf")])
+    rows.append([btn("♻️ Вернуть стандартные", "adm:ppr")])
+    rows.append([btn("⬅️ К Premium", "adm:pa")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 PERSONAS = {
     "teacher": ("🎓 Учитель", "Объясняй как терпеливый учитель: просто, с примерами, шаг за шагом."),
     "short": ("⚡ Кратко", "Отвечай максимально кратко: 1–3 предложения, без вступлений."),
@@ -6491,7 +7161,8 @@ def get_persona(uid: int | None) -> str:
 
 def chat_system(uid: int | None) -> str:
     persona = get_persona(uid)
-    return AI_SYSTEM_CHAT + (f"\n\nДополнительные пожелания пользователя к стилю ответов: {persona}" if persona else "")
+    return (AI_SYSTEM_CHAT + (f"\n\nДополнительные пожелания пользователя к стилю ответов: {persona}" if persona else "")
+            + memory_block(uid))
 
 
 def free_limit_error(uid: int | None) -> str | None:
