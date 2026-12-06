@@ -169,6 +169,16 @@ button.fi:active{background:var(--ln)}
 .vb{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 :root[data-th=light] .eo{background:#fff;color:#2b2840}
 @media(max-width:420px){header .logo{display:none}}
+.qa{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:4px}
+.qb{display:block;text-align:left;padding:13px 12px;border-radius:15px;border:1px solid var(--ln);background:var(--bg2)}
+.qb:active{background:var(--ln)}.qb i{font-style:normal;font-size:22px;display:block;margin-bottom:4px}
+.qb b{display:block;font-size:14.5px}.qb small{display:block;color:var(--mu);font:11.5px var(--mono);margin-top:2px}
+svg.bg{pointer-events:none}
+.hs2{position:relative;z-index:1;display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.hch{font-size:12.5px;padding:5px 11px;border-radius:20px;border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.16);color:#fff}
+.hch:active{background:rgba(255,255,255,.3)}
+.hsk{height:112px;border-radius:20px;background:var(--bg2);border:1px solid var(--ln);margin-bottom:12px}
+.grid.sm .cat{min-height:88px;padding:12px}.grid.sm .cat.w{min-height:72px}
 </style></head><body>
 <header><div class="logo">&gt;_</div><h1 id="bs">Claude Code</h1><span class="chip" id="model">…</span><span class="sp"></span>
 <button class="ib" id="bh" title="История">🕘</button><button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bt" title="Тема">☾</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
@@ -199,7 +209,7 @@ async function api(p,b){
   let tx='';try{tx=await r.text()}catch(_){}
   try{return JSON.parse(tx)}catch(_){const rid=(r.headers.get('cf-ray')||(tx.match(/Ray ID:?\s*(?:<[^>]*>\s*)*([0-9a-f]{12,})/i)||[])[1]||'');const ti=(tx.match(/<title[^>]*>([^<]*)/i)||[])[1]||'',sn=(ti.trim()||tx.replace(/<(style|script)\b[\s\S]*?<\/\1>/gi,' ').replace(/@font-face\s*\{[^}]*\}/gi,' ').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim()).slice(0,160);
     return{ok:false,error:(r.status===401?'Сессия устарела — закрой приложение и открой снова из бота':'Ошибка сервера ('+r.status+')'+(sn?': '+sn:'')+(rid?' · Ray ID: '+rid:'')+(r.status===403?' — блокировка на стороне хостинга (Cloudflare Render), не бота':''))}}}
-function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
+function demo(p,b){const x=demoX(p,b);if(x)return Promise.resolve(x);return new Promise(r=>setTimeout(()=>r(p==='init'?{ok:true,premium:true,model:'демо-режим',admin:true,run:{srv:true,php:true},env:true}:p==='send'?{ok:true}:p==='profile'?{ok:true,plan:'free',title:'Второй пилот',connected:true,until:'',days_left:0,req:12,tokens:18400,tokens30:240000,free_limit:30,opus:null,cap:40000,ref_days:7,invited:2,ref_link:'https://t.me/demo_bot?start=ref1',plans:[{days:7,stars:100},{days:30,stars:300}],trial:1}:
  {ok:true,answer:"Сделал простой скрипт. Запуск: `python main.py`\n\n```python\n# file: main.py\nimport asyncio\n\nasync def main():\n    print('Привет из Claude Code')\n\nasyncio.run(main())\n```\n\n- без зависимостей\n- легко расширить"}),900))}
 function fname(l,c,i){const m=c.match(/^\s*(?:#|\/\/|--|<!--)\s*file:\s*([^\s>]+)/i);return m?m[1]:'snippet'+(i?i:'')+(l?'.'+(EXT[l.toLowerCase()]||l):'')}
 function fmt(t){
@@ -259,7 +269,7 @@ $('#sheet').addEventListener('click',async e=>{
   if(ns){newS();save();render();$('#drawer').classList.remove('on');return}
   if(x){return ask('Удалить чат из истории?',()=>{const i=SS.findIndex(q=>q.id==x.dataset.x);if(SS[i]===CUR){SS.splice(i,1);SS.length?(CUR=SS[0],M=CUR.m):newS()}else SS.splice(i,1);save();render();sess()})}
   if(s){CUR=SS.find(q=>q.id==s.dataset.s);M=CUR.m;render();$('#drawer').classList.remove('on')}});
-$('#bs').onclick=sess;$('#model').onclick=models;
+$('#bs').onclick=()=>{if($('#code').classList.contains('v'))sess()};$('#model').onclick=models;
 $('#bf').onclick=()=>{const fl=[];M.forEach((m,mi)=>{if(m.r==='a'&&!m.e){let n=0;m.t.replace(/```([\w+#.-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g,(_,l,c)=>{fl.push([fname(l,c.replace(/\n$/,''),++n),l||'txt',c.split('\n').length])})}});
   $('#sheet').innerHTML='<h3>Файлы сессии</h3>'+(fl.length?fl.map(f=>`<div class=fi><span>${esc(f[0])}</span><span>${f[1]} · ${f[2]} стр.</span></div>`).join(''):'<p style="color:var(--mu)">Пока пусто — файлы появятся после первого ответа.</p>');
   $('#drawer').classList.add('on')};
@@ -286,15 +296,45 @@ function guide(){
    +(c.steps?c.steps.map((s,i)=>`<div class=st><div class=sn>${sv(s[0])}</div><div><b>${i+1}. ${s[1]}</b><small>${s[2]}</small></div></div>`).join('')+'<p class=note>Нужен Telegram Premium: подключение ботов — функция Telegram Business. Команды с точкой пиши сам в личных чатах — собеседник их не увидит.</p>':'')
    +(c.cmds||[]).map(x=>`<button class=cmd data-k="${esc(x[0])}"><code>${esc(x[0])}</code><span>${x[1]}</span></button>`).join('')
    +(c.cmds?'<p class=note>Нажми на команду, чтобы скопировать.</p>':'')+(c.id==='mk'?'<p class=note>📷 Пришли боту любое фото без подписи: под ним появятся кнопки «Улучшить», «Реставрация», «Стилизация» и «Своя правка».</p>':'')+(c.id==='code'?'<button class="big promo" data-go><b>Открыть Claude Code</b><small>Пиши задачу — получай готовые файлы</small></button>':'');return}
-  g.innerHTML=`<input class=sq id=q placeholder="Поиск по командам…" autocomplete=off><div id=gres></div><div id=gmain><div class=gh><h2>Всё, что умеет бот</h2><p>Выбери раздел: покажу команды и как ими пользоваться.</p></div>
-  <button class=promo data-go><b>Claude Code</b><small>Код, баги и готовые файлы прямо в Telegram · Premium</small></button>
-  <div class=grid>${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`}
+  g.innerHTML=`<input class=sq id=q placeholder="Поиск по командам…" autocomplete=off><div id=gres></div><div id=gmain>
+  <div id=hstat><div class=hsk></div></div>
+  <h3 class=sh style="margin-top:4px">Быстрый старт</h3>
+  <div class=qa>
+   <button class=qb data-k=".улучши"><i>✨</i><b>Улучшить фото</b><small>ответом на фото</small></button>
+   <button class=qb data-k=".рисуй "><i>🎨</i><b>Нарисовать</b><small>.рисуй описание</small></button>
+   <button class=qb data-go><i>💻</i><b>Написать код</b><small>Claude Code</small></button>
+   <button class=qb data-c=conn><i>🔌</i><b>Подключить бота</b><small>за минуту</small></button>
+  </div>
+  <p class=note style="margin:6px 2px 0">Первые два копируют команду: вставь её в личный чат.</p>
+  <h3 class=sh>Популярные команды</h3>
+  <div class=chips style="margin-top:0">${['.ии','.афк','.объясни','.исправь','.рисуй','.фото','.реставрация','.курс'].map(x=>`<button data-k="${x}">${x}</button>`).join('')}</div>
+  <h3 class=sh>Все разделы</h3>
+  <div class="grid sm">${CATS.map(x=>`<button class="cat${x.w?' w':''}" data-c=${x.id} ${bg(x.c)}>${sv(x.i,'bg')}<div class=ic>${sv(x.i)}</div><b>${x.t}</b><small>${x.d}</small></button>`).join('')}</div></div>`;
+  homeStat();homeLoad()}
+/* первая страница: статус тарифа и подключения (один запрос profile, кэш 30 с) */
+let HOME=null,HBUSY=false,BT='';
+const HSC={admin:['#7a5cff','#4326b8'],premium:['#f0b84a','#b9741c'],free:['#6b7a90','#38465a']};
+function titleSet(){const e=$('#bs'),c=$('#code');if(e)e.textContent=c&&c.classList.contains('v')?'Claude Code':(BT||'Помощник')}
+function homeStat(){
+  const el=$('#hstat');if(!el||!HOME)return;const p=HOME.p;
+  if(!p||!p.ok){el.innerHTML='';return}
+  const nm={admin:'Админ',premium:'Premium',free:'Бесплатный'}[p.plan]||'Бесплатный',col=HSC[p.plan]||HSC.free;
+  const sub=p.plan==='admin'?'Без лимитов':p.plan==='premium'?'осталось '+p.days_left+' дн.':(p.free_limit?p.req+' из '+p.free_limit+' запросов ИИ сегодня':'Без лимита запросов');
+  el.innerHTML=`<div class=pc style="background:linear-gradient(135deg,${col[0]},${col[1]})">${sv('gem','bg')}<small>Твой тариф</small><h2>${nm}</h2><p>${sub}</p>`
+   +(p.plan==='free'&&p.free_limit?bar(p.req,p.free_limit,'#fff'):'')
+   +`<div class=hs2>`+(p.connected?'<button class=hch data-tab=st>✅ Бот подключён</button>':'<button class=hch data-c=conn>⚠️ Бот не подключён: как подключить</button>')
+   +(p.plan==='free'?`<button class=hch data-tab=me>💎 ${p.trial?'Попробовать Premium':'Premium'}</button>`:'<button class=hch data-tab=me>Профиль ›</button>')+'</div></div>'}
+async function homeLoad(){
+  if(HOME&&Date.now()-HOME.ts<30000)return;if(HBUSY)return;HBUSY=true;
+  try{const p=await api('profile');HOME={ts:Date.now(),p};if(p&&p.ok&&p.title){BT=p.title;titleSet()}}catch(e){HOME={ts:Date.now(),p:null}}
+  HBUSY=false;homeStat()}
 function show(v){['code','guide','me','st','env'].forEach(k=>$('#'+k).classList.toggle('v',k===v));if(v==='me')me();if(v==='env')envOpen();if(v==='st'){SSUB='main';UU=null;st()}
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.t===v));
-  $('#bh').style.visibility=$('#bf').style.visibility=$('#bn').style.visibility=v==='code'?'visible':'hidden';if(v==='code')$('#feed').scrollTop=1e9}
+  $('#bh').style.visibility=$('#bf').style.visibility=$('#bn').style.visibility=v==='code'?'visible':'hidden';if(v==='code')$('#feed').scrollTop=1e9;titleSet()}
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{hap();show(t.dataset.t)});
 $('#guide').addEventListener('click',async e=>{
   const c=e.target.closest('[data-c]'),k=e.target.closest('[data-k]');hap();
+  const tb=e.target.closest('[data-tab]');if(tb)return show(tb.dataset.tab);
   if(e.target.closest('[data-go]'))return show('code');
   if(e.target.closest('[data-b]')){CAT=null;return guide()}
   if(c){CAT=c.dataset.c;return guide()}

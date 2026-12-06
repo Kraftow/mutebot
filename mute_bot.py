@@ -8383,7 +8383,8 @@ async def cc_profile(uid: int) -> dict:
            "ref_days": REF_DAYS, "invited": sum(1 for v in refs_.values() if v == uid),
            "ref_link": f"https://t.me/{me}?start=ref{uid}" if REF_DAYS > 0 else "",
            "plans": [{"days": d, "stars": s} for d, s in PREMIUM_PLANS],
-           "trial": PREMIUM_TRIAL_DAYS if (not full and uid not in prem()["trial_used"]) else 0}
+           "trial": PREMIUM_TRIAL_DAYS if (not full and uid not in prem()["trial_used"]) else 0,
+           "title": BOT_TITLE, "connected": bool(_cc_conns(uid))}
     if full and not admin:
         out["opus"] = opus_state()["by_user"].get(str(uid), {}).get("tokens", 0)
     return out
