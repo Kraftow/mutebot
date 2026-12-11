@@ -2373,6 +2373,13 @@ def _write_json(path: str, data) -> None:
 
 restrictions: dict[str, list[str]] = _read_json(RESTR_FILE, {})
 users_info: dict[str, dict] = _read_json(INFO_FILE, {})
+BLOCKED_FILE = "blocked_users.json"      # кто заблокировал бота / удалил аккаунт (по итогам проверки в админ-панели)
+blocked_db: dict = _read_json(BLOCKED_FILE, {})
+if not isinstance(blocked_db, dict):
+    blocked_db = {}
+blocked_db.setdefault("users", {})       # id -> {"t": когда обнаружили, "k": "b" заблокировал | "d" удалил аккаунт}
+blocked_db.setdefault("last", {})        # итог последней проверки
+blk_job: dict | None = None
 sub_admins: dict[str, list[str]] = _read_json(ADMINS_FILE, {})   # админы, выданные через панель
 ex_admins: set[int] = set(_read_json("ex_admins.json", []))   # когда-либо бывшие админы (выданные)
 
@@ -5259,6 +5266,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         ("users", "🚫 Ограниченные", "adm:ul:r:0"), ("global", "🌐 Глобальные", "adm:u:g"),
         ("stats", "📊 Статистика", "adm:st"), ("stats", "🧠 Токены ИИ", "adm:tk:0"),
         ("mutes", "🔇 Муты", "adm:mutes"), ("joke", "🎭 Шутки", "adm:jk"),
+        ("users", "🚫 Заблокировали бота", "adm:blk:0"),
         ("bc", "📢 Рассылка", "adm:bc"), ("spam", "🛑 Стоп весь спам", "adm:spam_stop"),
         ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
     ]
@@ -5881,6 +5889,104 @@ async def list_view(f: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     if page < pages - 1:
         nav.append(btn("▶️", f"adm:ul:{f}:{page + 1}"))
     rows.append(nav)
+    rows.append([btn("⬅️ В меню", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _blk_scan(job: dict, ids: list[int]) -> None:
+    """Проверка: шлём каждому действие «печатает…». Заблокировавшие бота отвечают ошибкой Forbidden."""
+    users = blocked_db["users"]
+    for i, uid in enumerate(ids, 1):
+        if job["cancelled"]:
+            break
+        key = str(uid)
+        try:
+            try:
+                await bot.send_chat_action(uid, ChatAction.TYPING)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                await bot.send_chat_action(uid, ChatAction.TYPING)
+            job["ok"] += 1
+            if users.pop(key, None):
+                job["back"] += 1                 # раньше был в списке, а теперь бот снова доступен
+        except TelegramForbiddenError as e:
+            kind = "d" if "deactivated" in str(e).lower() else "b"
+            users[key] = {"t": (users.get(key) or {}).get("t") or int(time.time()), "k": kind}
+            job["blocked" if kind == "b" else "gone"] += 1
+        except TelegramBadRequest:
+            job["none"] += 1                     # чата нет: человек ни разу не открывал бота
+        except Exception:
+            job["fail"] += 1
+        job["i"] = i
+        if i % 100 == 0:
+            with contextlib.suppress(Exception):
+                _write_json(BLOCKED_FILE, blocked_db)
+        await asyncio.sleep(0.05)
+    job["done"] = True
+    blocked_db["last"] = {"t": int(time.time()), "n": job["i"], "total": job["total"], "cancelled": job["cancelled"]}
+    with contextlib.suppress(Exception):
+        _write_json(BLOCKED_FILE, blocked_db)
+    with contextlib.suppress(Exception):
+        word = "остановлена" if job["cancelled"] else "завершена"
+        await bot.send_message(job["by"], f"🔍 Проверка {word}: {job['i']} из {job['total']}\n"
+                                          f"🚫 Заблокировали бота: {job['blocked']}\n"
+                                          f"👻 Удалили аккаунт: {job['gone']}\n"
+                                          f"✅ Вернулись (сняты со списка): {job['back']}\n"
+                                          f"💤 Не открывали бота: {job['none']}\n❌ Ошибок: {job['fail']}")
+
+
+def blk_start(admin_id: int) -> str:
+    global blk_job
+    if blk_job and not blk_job["done"]:
+        return "Проверка уже идёт"
+    ids = sorted(all_user_ids() - ADMIN_IDS)
+    if not ids:
+        return "Некого проверять"
+    blk_job = {"total": len(ids), "i": 0, "ok": 0, "blocked": 0, "gone": 0, "back": 0, "none": 0, "fail": 0,
+               "done": False, "cancelled": False, "by": admin_id}
+    asyncio.create_task(_blk_scan(blk_job, ids))
+    return f"Проверяю {len(ids)} чел."
+
+
+def blk_stop() -> str:
+    if blk_job and not blk_job["done"]:
+        blk_job["cancelled"] = True
+        return "Останавливаю проверку…"
+    return "Сейчас ничего не проверяется"
+
+
+async def blocked_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    users = blocked_db["users"]
+    ids = sorted((int(u) for u in users), key=lambda u: users[str(u)].get("t", 0), reverse=True)
+    nb = sum(1 for v in users.values() if v.get("k") == "b")
+    pages = max(1, -(-len(ids) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    await ensure_info(chunk)
+    running = bool(blk_job and not blk_job["done"])
+    text = (f"🚫 <b>Заблокировали бота:</b> {nb}\n👻 <b>Удалили аккаунт:</b> {len(users) - nb}\n")
+    last = blocked_db["last"]
+    text += (f"Последняя проверка: {fmt_ts(last.get('t'))} ({last.get('n', 0)} из {last.get('total', 0)})\n"
+             if last else "Проверка ещё не запускалась — нажми «Проверить всех».\n")
+    if running:
+        text += (f"\n🔍 Идёт проверка: {blk_job['i']} из {blk_job['total']} · найдено "
+                 f"{blk_job['blocked'] + blk_job['gone']}\n")
+    if ids:
+        text += f"\nСтраница {page + 1}/{pages}. Дата — когда обнаружили при проверке."
+    rows = []
+    for u in chunk:
+        v = users[str(u)]
+        day = datetime.fromtimestamp(v.get("t", 0), ADMIN_TZ).strftime("%d.%m")
+        rows.append([btn(f"{'🚫' if v.get('k') == 'b' else '👻'} {user_name(u)[:20]} · {u} · {day}", f"adm:u:{u}")])
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️", f"adm:blk:{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn("▶️", f"adm:blk:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("⛔ Остановить", "adm:blkx")] if running else [btn("🔍 Проверить всех", "adm:blks")])
+    rows[-1].append(btn("🔄 Обновить", f"adm:blk:{page}"))
     rows.append([btn("⬅️ В меню", "adm:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -6838,7 +6944,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
                "adv", "advt", "advc", "advgo"):
         need = "main"
-    elif act in ("ul", "find") or (act == "u" and arg != "g"):
+    elif act in ("ul", "find", "blk", "blks", "blkx") or (act == "u" and arg != "g"):
         need = "users"
     elif act in ("t", "ur", "u"):
         need = "global" if arg == "g" else "restrict"
@@ -6879,6 +6985,17 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     elif act == "ul":
         await show(await list_view(arg, int(parts[3])))
+
+    elif act == "blk":
+        await show(await blocked_view(int(arg) if arg.isdigit() else 0))
+
+    elif act == "blks":
+        notice = blk_start(admin_id)
+        await show(await blocked_view(0))
+
+    elif act == "blkx":
+        notice = blk_stop()
+        await show(await blocked_view(0))
 
     elif act == "u":
         await show(await user_card(arg, admin_id))
