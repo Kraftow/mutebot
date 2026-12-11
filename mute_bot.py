@@ -8783,8 +8783,8 @@ async def cc_adminact(uid: int, b: dict) -> dict:
     return {"ok": False, "error": "Неизвестное действие"}
 
 
-# ---------- 🎄 Новогодний модуль (папка newyear/) — NY-START ----------
-# Удалить после праздников: убрать этот блок, строки с «# NY» и папку newyear/. Подробности — newyear/README.md
+# ---------- 🎄 Новогодний модуль (newyear.py и ny_*) — NY-START ----------
+# Удалить после праздников: убрать этот блок, строки с «# NY» и файлы newyear.py, ny_*. Подробности — NY_README.md
 try:
     import newyear
 except Exception as _e:                      # нет папки или ошибка в ней — бот работает как обычно
