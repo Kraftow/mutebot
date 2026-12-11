@@ -2225,6 +2225,8 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(code_cmd(m))
         elif first in PREM_BIZ_CMDS:
             asyncio.create_task(premium_biz_cmd(m, first))
+        elif newyear and newyear.is_cmd(first):                     # NY
+            asyncio.create_task(newyear.run_cmd(m, first))          # NY
         return
 
     # Собеседник — главный аккаунт: его не удаляем, он может снять мут и спам
@@ -5261,6 +5263,8 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         ("ai", "🧹 Сброс ИИ-диалогов", "adm:aireset"), ("export", "📤 Экспорт данных", "adm:export"),
     ]
     items.append((None, "🎼 Токены Claude", "adm:ox"))
+    if newyear:                                                     # NY
+        items.extend(newyear.menu_items())                          # NY
     if is_main(uid):
         items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
         items.append((None, "💎 Premium", "adm:pa"))
@@ -8779,6 +8783,32 @@ async def cc_adminact(uid: int, b: dict) -> dict:
     return {"ok": False, "error": "Неизвестное действие"}
 
 
+# ---------- 🎄 Новогодний модуль (папка newyear/) — NY-START ----------
+# Удалить после праздников: убрать этот блок, строки с «# NY» и папку newyear/. Подробности — newyear/README.md
+try:
+    import newyear
+except Exception as _e:                      # нет папки или ошибка в ней — бот работает как обычно
+    newyear = None
+    print("newyear не загружен:", _e)
+
+
+def _ny_setup(app=None) -> None:
+    global HELP_TEXT
+    if not newyear:
+        return
+    try:
+        newyear.setup(dp, bot, app=app, ask_ai=ask_ai, set_text=set_text, delete_msg=delete_msg,
+                      delete_later=delete_later, get_owner_id=get_owner_id, audience=audience,
+                      BC_AUD_NAMES=BC_AUD_NAMES, bc_delay=BC_DELAY, is_main=is_main, has_perm=has_perm,
+                      is_panel_admin=is_panel_admin, PHOTO_STYLES=PHOTO_STYLES, ui_font_path=_ui_font_path,
+                      gfx_ready=gfx_ready, tz=ADMIN_TZ, help_ttl=HELP_TTL)
+        if newyear.is_cmd(".нг") and ".нг —" not in HELP_TEXT:
+            HELP_TEXT = HELP_TEXT.replace(".хелп — этот список", ".нг — 🎄 новогодние команды\n.хелп — этот список")
+    except Exception as e:
+        print("newyear: ошибка подключения:", e)
+# ---------- NY-END ----------
+
+
 # ---------- Запуск ----------
 # Если задан WEBHOOK_URL (или бот запущен на Render, где RENDER_EXTERNAL_URL
 # задаётся автоматически) — работаем через вебхук. Иначе — обычный polling.
@@ -8807,6 +8837,7 @@ def run_webhook() -> None:
     dp.startup.register(on_startup)
     app = web.Application()
     app.router.add_get("/", health)
+    _ny_setup(app)                                                  # NY
     import ccapp
     ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS, cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel,
                  cc_settings, cc_setsettings, cc_admin, cc_adminact)
@@ -8818,6 +8849,7 @@ def run_webhook() -> None:
 
 
 async def run_polling() -> None:
+    _ny_setup()                                                     # NY
     await bot.delete_webhook()
     await restore_usage()
     asyncio.create_task(_cc_restore_owners())

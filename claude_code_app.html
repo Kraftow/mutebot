@@ -923,4 +923,6 @@ $('#bh').onclick=sess;$('#tp').onclick=tpl;
 
 guide();show('guide');async function init(){try{const d=await api('init');INITERR=d.ok===false?(d.error||'сервер не ответил'):'';ADM=!!d.admin;ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=INITERR?'ошибка':(d.model||'авто');lockText();$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
 render();init();
-</script></body></html>
+</script>
+<!-- NY-START --><script src="/ny/ny.js" defer></script><!-- NY-END -->
+</body></html>
