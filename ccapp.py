@@ -65,6 +65,9 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
     async def page(_: web.Request) -> web.Response:
         return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-cache"})
 
+    async def games_js(_: web.Request) -> web.Response:
+        return web.FileResponse(os.path.join(os.path.dirname(HTML_PATH), "games.js"), headers={"Cache-Control": "no-cache"})
+
     async def auth(req: web.Request):
         init_data = req.headers.get("X-Init-Data", "")
         if not init_data:                       # клиент шлёт initData в теле запроса (_init)
@@ -279,6 +282,7 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
     app.router.add_post("/api/cc/trial", trial)
     app.router.add_post("/api/cc/profile", profile)
     app.router.add_get("/cc", page)
+    app.router.add_get("/cc/games.js", games_js)
     app.router.add_post("/api/cc/init", init)
     app.router.add_post("/api/cc/chat", chat)
     app.router.add_post("/api/cc/send", send)
