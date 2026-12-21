@@ -67,6 +67,7 @@ from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
+import reqlog
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramRetryAfter
@@ -229,6 +230,10 @@ AI_PROVIDERS: dict[str, dict] = {
                "url": os.getenv("OPENAI_API_URL", "https://api.openai.com/v1/chat/completions"),
                "key": os.getenv("OPENAI_API_KEY"),
                "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini")},
+    "xai": {"label": "✖️ xAI (Grok)", "env": "XAI_API_KEY",
+            "url": "https://api.x.ai/v1/chat/completions",
+            "key": os.getenv("XAI_API_KEY"),
+            "model": os.getenv("XAI_MODEL", "grok-4.7")},
     "sambanova": {"label": "🚀 SambaNova", "env": "SAMBANOVA_API_KEY",
                   "url": "https://api.sambanova.ai/v1/chat/completions",
                   "key": os.getenv("SAMBANOVA_API_KEY"),
@@ -482,6 +487,20 @@ def _load_json_file(path: str, default):
             os.replace(path, f"{path}.bad")
         print(f"⚠️ Файл {path} повреждён — отложен в {path}.bad, состояние восстановится из копии в Telegram")
         return default
+
+
+# ---------- Журнал запросов к ИИ ----------
+REQLOG_FILE = "request_log.json"
+request_log: dict = _load_json_file(REQLOG_FILE, {})
+
+
+def log_request(uid: int, src: str, text: str) -> None:
+    try:
+        reqlog.add(request_log, uid, src, text)
+        _atomic_dump(REQLOG_FILE, request_log, ensure_ascii=False)
+        schedule_usage_backup(slow=True)
+    except Exception as e:           # журнал не должен ломать ответы бота
+        print("Не удалось записать запрос в журнал:", e)
 
 
 # ---------- Хранилище мутов ----------
@@ -1909,6 +1928,7 @@ async def photo_tool_cmd(m: Message, kind: str) -> None:
 
 async def photo_job(chat_id: int, uid: int, fid: str, kind: str, arg: str = "") -> None:
     """Обработка фото по кнопке в чате с ботом; результат приходит с тем же меню (можно крутить дальше)."""
+    log_request(uid, "🖼 Фото", f"{kind}: {arg}" if arg else kind)
     cloud = kind != "enhance"
     if cloud:
         left = edit_cooldown_left(uid)
@@ -2158,6 +2178,10 @@ async def handle(m: Message, is_new: bool) -> None:
     if is_owner:
         cmd = text.lower()
         first = cmd.split(maxsplit=1)[0] if cmd else ""
+        if is_new and (first in (".ии", ".ai", ".текст", ".text") or any(first in group for group in (
+                DRAW_CMDS, VIDEO_CMDS, EDIT_CMDS, PHOTO_CMDS, TTS_CMDS,
+                EXPLAIN_CMDS, FIX_CMDS, CODE_CMDS, PREM_BIZ_CMDS))):
+            log_request(m.from_user.id, "✉️ Команда в чате", text)
         if is_new and not text.startswith('.'):
             # владелец сам пишет в чат — автоответчик тут молчит AFK_PAUSE секунд
             afk_pause[(conn_id, m.chat.id)] = time.time() + AFK_PAUSE
@@ -2692,7 +2716,7 @@ _archives: list[int] = []
 _last_archive = 0.0
 _backup_lock = asyncio.Lock()
 _STATE_KEYS = {"ai_usage", "ai_choice", "opus_usage", "premium", "known_users", "users_info", "restrictions",
-               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache", "key_pool"}
+               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache", "key_pool", "request_log"}
 
 
 def _backup_chat() -> int | None:
@@ -2759,8 +2783,12 @@ def _build_state() -> str:
              "known_users": {k: sorted(v) for k, v in known_users.items()}, "users_info": users_info,
              "restrictions": restrictions, "sub_admins": sub_admins, "ex_admins": sorted(ex_admins),
              "afk": afk, "muted": muted, "code_mode": sorted(code_mode), "msg_cache": cache,
-             "key_pool": key_pool.export()}
+             "key_pool": key_pool.export(),
+             "request_log": {k: list(v) for k, v in request_log.items()}}
     body = json.dumps(state, ensure_ascii=False)
+    while len(body.encode("utf-8")) > BACKUP_MAX_BYTES and state["request_log"]:   # сначала режем старый журнал
+        reqlog.drop_oldest(state["request_log"])
+        body = json.dumps(state, ensure_ascii=False)
     while len(body.encode("utf-8")) > BACKUP_MAX_BYTES and cache:    # слишком большой файл не скачать при старте
         del cache[: max(1, len(cache) // 5)]                          # режем самые старые сообщения кэша
         body = json.dumps(state, ensure_ascii=False)
@@ -2908,6 +2936,9 @@ def _apply_state(data: dict, overwrite: bool = False) -> list[str]:
             msg_cache.popitem(last=False)
         if len(msg_cache) != n1:
             done.append(f"msg_cache({len(msg_cache)})")
+    if isinstance(data.get("request_log"), dict) and reqlog.merge(request_log, data["request_log"]):
+        _atomic_dump(REQLOG_FILE, request_log, ensure_ascii=False)
+        done.append("request_log")
     meta = data.get("_meta")
     if isinstance(meta, dict):
         _archives = [int(x) for x in meta.get("archives", [])]
@@ -5277,6 +5308,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
         items.append((None, "💎 Premium", "adm:pa"))
         items.append((None, "🛡 Админы", "adm:ads"))
+        items.append((None, "📝 Запросы пользователей", "adm:rq:0"))
     vis = [btn(t, d) for perm, t, d in items if perm is None or has_perm(uid, perm)]
     if not vis:
         text += "\nПока нет доступных разделов — попроси главного админа выдать права."
@@ -5846,22 +5878,204 @@ def ais_reset(sec: str) -> None:
             set_media_model(key, None)
 
 
+# ---------- Модели по известным названиям (GPT, Claude, Gemini, Grok…) ----------
+BRANDS = (   # (код, название, какие слова в имени модели относятся к нему); порядок проверки важен
+    ("gpt", "🤖 GPT (OpenAI)", r"gpt|(^|/)o[134](-|$)"),
+    ("claude", "🎼 Claude (Anthropic)", r"claude"),
+    ("gemini", "✨ Gemini (Google)", r"gemini|gemma"),
+    ("grok", "✖️ Grok (xAI)", r"grok"),
+    ("deepseek", "🐋 DeepSeek", r"deepseek"),
+    ("nemotron", "🟩 Nemotron (NVIDIA)", r"nemotron"),
+    ("llama", "🦙 Llama (Meta)", r"llama"),
+    ("qwen", "🐼 Qwen (Alibaba)", r"qwen|qwq"),
+    ("mistral", "🌬 Mistral", r"mistral|mixtral|codestral|devstral"),
+    ("other", "📦 Другие", r""),
+)
+BRAND_NAMES = {code: name for code, name, _ in BRANDS}
+BRAND_PAGE = 6
+TAG_WORDS = {"💻": "хороша для кода", "🤔": "долго думает", "👁": "понимает картинки",
+             "⚡": "быстрая", "🧠": "крупная и умная", "⚖️": "средняя"}
+
+
+DEFAULT_ABOUT = {   # характеристики моделей, которых нет в каталоге по задачам
+    "grok-4.7": "флагман xAI: сложные задачи и код",
+    "gpt-4o-mini": "лёгкая и быстрая: чат, перевод, простые просьбы",
+    "claude-opus-5-5": "самая сильная модель Claude из подключённых: тексты, код, сложные вопросы",
+}
+
+
+def brand_of(model: str) -> str:
+    n = model.lower()
+    return next(code for code, _, rx in BRANDS if re.search(rx, n))
+
+
+def model_price(pid: str, model: str, sp: tuple | None) -> str:
+    """Платит ли владелец бота за эту модель (оценка по сервису и каталогу)."""
+    url = AI_PROVIDERS[pid]["url"]
+    if "openrouter.ai" in url:
+        return "🆓 бесплатная (с лимитами)" if model.endswith(":free") or model == "openrouter/free" else "💲 платная"
+    if pid in ("openai", "opus", "xai") or "deepseek.com" in url:
+        return "💲 платная"
+    if sp:
+        return _PRICE.get(sp[2], sp[2])
+    if pid == "gemini" and "pro" in model:
+        return "💲 может быть платной"
+    return "🆓 бесплатная (с лимитами)"
+
+
+def model_catalog() -> list[dict]:
+    out: dict[tuple[str, str], dict] = {}
+
+    def add(pid: str, model: str, title: str, lock: str | None, sp=None, about: str = "") -> None:
+        out.setdefault((pid, model), {
+            "pid": pid, "model": model, "title": title, "lock": lock, "sp": sp, "about": about,
+            "brand": brand_of(model), "price": model_price(pid, model, sp),
+            "key": hashlib.md5(f"{pid}|{model}".encode()).hexdigest()[:8]})
+
+    for sec in ("chat", "fast", "code", "think"):
+        for it in AI_SECTIONS.get(sec, {}).get("items", []):
+            if it[0] in AI_PROVIDERS:
+                add(it[0], it[1], it[2], ais_lock(sec, it),
+                    AI_SPECS.get(f"{sec}|{it[2]}") or AI_SPECS.get(it[2]), it[3])
+    for pid, cfg in AI_PROVIDERS.items():        # модели по умолчанию каждого сервиса и выбранные в панели
+        for model in (cfg["model"], (ai_choice.get("models") or {}).get(pid)):
+            if model:
+                add(pid, model, model, None if cfg["key"] else f"нужен {cfg['env']}")
+    return list(out.values())
+
+
+def model_card(it: dict, mark: str, admin: bool) -> str:
+    cfg = AI_PROVIDERS[it["pid"]]
+    text = (f"\n{mark}<b>{html_escape(it['title'][:60])}</b>\n"
+            f"через {html_escape(cfg['label'])} · {it['price']}\n")
+    text += ("👑 только админы и Premium (есть лимит)\n" if it["pid"] == "opus"
+             else "💎 выбрать могут Premium и админы\n")
+    sp = it["sp"]
+    if sp:
+        text += (f"⚡ скорость {'●' * sp[0]}{'○' * (3 - sp[0])} · 🧠 ум {'●' * sp[1]}{'○' * (3 - sp[1])}\n"
+                 f"👍 {html_escape(sp[3])}\n👎 {html_escape(sp[4])}\n")
+    else:
+        words = [w for t, w in TAG_WORDS.items() if t in model_tags(it["model"])]
+        about = it["about"] or DEFAULT_ABOUT.get(it["model"]) or ", ".join(words) or "универсальная модель"
+        text += f"ℹ️ {html_escape(about[:200])}\n"
+    if it["lock"]:
+        text += f"🔒 {html_escape(it['lock']) if admin else 'пока не подключена'}\n"
+    return text
+
+
+def brand_rows(prefix: str, current: str | None) -> list:
+    items = model_catalog()
+    buttons = []
+    for code, name, _ in BRANDS:
+        group = [i for i in items if i["brand"] == code]
+        if not group:
+            continue
+        mark = "✅ " if code == current else ("🔒 " if all(i["lock"] for i in group) else "")
+        buttons.append(btn(mark + name, f"{prefix}:{code}:0"))
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+def brand_view(brand: str, page: int, current: tuple | None, admin: bool,
+               page_prefix: str, pick_prefix: str, back: str) -> tuple[str, InlineKeyboardMarkup]:
+    group = sorted((i for i in model_catalog() if i["brand"] == brand), key=lambda i: bool(i["lock"]))
+    pages = max(1, -(-len(group) // BRAND_PAGE))
+    page = min(max(page, 0), pages - 1)
+    text = f"<b>{BRAND_NAMES.get(brand, 'Модели')}</b>\n"
+    rows = []
+    for it in group[page * BRAND_PAGE:(page + 1) * BRAND_PAGE]:
+        mark = "✅ " if current == (it["pid"], it["model"]) else ("🔒 " if it["lock"] else "")
+        card = model_card(it, mark, admin)
+        if len(text) + len(card) < 3900:
+            text += card
+        label = f"{mark}{it['title']} · {AI_PROVIDERS[it['pid']]['label']}"
+        rows.append([btn(label[:60], f"{pick_prefix}:{brand}:{it['key']}")])
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️", f"{page_prefix}:{brand}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn("▶️", f"{page_prefix}:{brand}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("⬅️ Назад", back)])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def find_model(key: str) -> dict | None:
+    return next((i for i in model_catalog() if i["key"] == key), None)
+
+
+def admin_brand_view(brand: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    return brand_view(brand, page, (current_ai_id(), current_ai()["model"]), True,
+                      "adm:aib", "adm:aibm", "adm:aip")
+
+
 def aip_view() -> tuple[str, InlineKeyboardMarkup]:
-    cur_id = current_ai_id()
     cur = current_ai()
-    text = (f"🧠 <b>ИИ для бота</b>\n\nСейчас: <b>{html_escape(cur['label'])}</b>\n"
-            f"Модель: <code>{html_escape(cur['model'])}</code>\n\n"
-            "Выбор действует на всё: .ии, .афк ии, .объясни, .исправь, чат с ботом "
-            "и улучшение промптов. Расшифровка голосовых всегда идёт через Groq.")
-    rows = [[btn(("✅ " if pid == cur_id else "") + cfg["label"], f"adm:aips:{pid}")]
-            for pid, cfg in AI_PROVIDERS.items() if cfg["key"]]
-    off = [f"{cfg['label']} (нужен {cfg['env']})" for cfg in AI_PROVIDERS.values() if not cfg["key"]]
-    if off:
-        text += "\n\n⚪ Не подключены:\n" + "\n".join(html_escape(x) for x in off)
+    text = (f"🧠 <b>ИИ для бота</b>\n\nСейчас: <b>{html_escape(cur['model'])}</b>\n"
+            f"через {html_escape(cur['label'])}\n\n"
+            "Выбери, чья модель будет отвечать всем. 🔒 — нет ключа. "
+            "Claude получают только админы и Premium, остальным отвечает основной ИИ. "
+            "Расшифровка голосовых всегда идёт через Groq.")
+    rows = brand_rows("adm:aib", brand_of(cur["model"]))
     rows.append([btn("📚 Модели по задачам (код, картинки…)", "adm:aic")])
     rows.append([btn("🧪 Проверить текущий", "adm:aipt")])
     rows.append([btn("🎛 Все рабочие модели", "adm:aim")])
     rows.append([btn("⬅️ В меню", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _pager(prefix: str, page: int, pages: int) -> list:
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️", f"{prefix}:{page - 1}"))
+    nav.append(btn(f"{page + 1}/{pages}", "adm:noop"))
+    if page < pages - 1:
+        nav.append(btn("▶️", f"{prefix}:{page + 1}"))
+    return nav
+
+
+async def req_users_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
+    reqlog.prune(request_log)
+    ids = reqlog.users(request_log)
+    pages = max(1, -(-len(ids) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    await ensure_info(chunk)
+    text = (f"📝 <b>Запросы пользователей</b>\nЗа {reqlog.KEEP_DAYS} дней, людей: <b>{len(ids)}</b>\n\n"
+            + ("Выбери пользователя:" if ids else "Пока запросов нет."))
+    rows = [[btn(f"{user_name(u)[:24]} · {len(request_log[str(u)])}", f"adm:rqu:{u}:0")] for u in chunk]
+    rows.append(_pager("adm:rq", page, pages))
+    rows.append([btn("⬅️ В меню", "adm:menu")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def req_days_view(uid: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    days = reqlog.days(request_log, uid, ADMIN_TZ)
+    pages = max(1, -(-len(days) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    text = (f"📝 <b>{html_escape(user_name(uid))}</b> · <code>{uid}</code>\n\n"
+            + ("Выбери дату:" if days else "Запросов нет."))
+    rows = [[btn(f"📅 {d[8:]}.{d[5:7]}.{d[:4]} — {len(r)}", f"adm:rqd:{uid}:{d}:0")]
+            for d, r in days[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+    rows.append(_pager(f"adm:rqu:{uid}", page, pages))
+    rows.append([btn("⬅️ К пользователям", "adm:rq:0")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def req_day_view(uid: int, day: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    items = dict(reqlog.days(request_log, uid, ADMIN_TZ)).get(day, [])
+    chunks: list[str] = [""]
+    for ts, src, body in items:
+        when = datetime.fromtimestamp(ts, ADMIN_TZ).strftime("%H:%M")
+        block = f"<b>{when}</b> · {src}\n{html_escape(body)}\n\n"
+        if chunks[-1] and len(chunks[-1]) + len(block) > 3500:
+            chunks.append("")
+        chunks[-1] += block
+    page = min(max(page, 0), len(chunks) - 1)
+    text = (f"📝 <b>{html_escape(user_name(uid))}</b> · {day[8:]}.{day[5:7]}.{day[:4]}\n\n"
+            + (chunks[page] or "Запросов нет."))
+    rows = [_pager(f"adm:rqd:{uid}:{day}", page, len(chunks)),
+            [btn("⬅️ К датам", f"adm:rqu:{uid}:0")]]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -6450,6 +6664,7 @@ async def run_inline_job(token: str, inline_message_id: str) -> str:
         return "busy"
     job["busy"] = True
     icon, title, system = AI_INLINE_MODES[job["mode"]]
+    log_request(job["uid"], "🔎 Инлайн", job["text"])
     try:
         ans = await ask_ai([{"role": "user", "content": job["text"][:3000]}], system,
                            uid=job["uid"], timeout=60)
@@ -6942,7 +7157,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
                "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
                "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
-               "adv", "advt", "advc", "advgo"):
+               "adv", "advt", "advc", "advgo", "aib", "aibm", "rq", "rqu", "rqd"):
         need = "main"
     elif act in ("ul", "find", "blk", "blks", "blkx") or (act == "u" and arg != "g"):
         need = "users"
@@ -6985,6 +7200,15 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
 
     elif act == "ul":
         await show(await list_view(arg, int(parts[3])))
+
+    elif act == "rq":
+        await show(await req_users_view(int(arg)))
+
+    elif act == "rqu":
+        await show(req_days_view(int(arg), int(parts[3])))
+
+    elif act == "rqd":
+        await show(req_day_view(int(arg), parts[3], int(parts[4])))
 
     elif act == "blk":
         await show(await blocked_view(int(arg) if arg.isdigit() else 0))
@@ -7312,6 +7536,23 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             notice = f"Выбрано: {cfg['label']}"
         await show(aip_view())
 
+    elif act == "aib":
+        await show(admin_brand_view(arg, int(parts[3])))
+
+    elif act == "aibm":
+        it = find_model(parts[3])
+        if not it:
+            notice = "Список устарел"
+        elif it["lock"]:
+            notice = f"Недоступно: {it['lock']}"
+        elif not prov_global_ready(it["pid"]):
+            notice = "Для этого сервиса нет общего ключа"
+        else:
+            set_ai_choice(it["pid"])
+            set_ai_model(it["pid"], it["model"])
+            notice = f"Выбрано: {it['title']}"[:190]
+        await show(admin_brand_view(arg, 0))
+
     elif act == "aipt":
         await cq.answer("Проверяю, до минуты…")
         answered = True
@@ -7629,6 +7870,7 @@ async def send_code_answer(m: Message, answer: str) -> None:
 
 
 async def code_answer(m: Message, prompt: str) -> None:
+    log_request(m.from_user.id, "💻 Код", prompt)
     hist = code_history[m.chat.id]
     hist.append({"role": "user", "content": prompt})
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
@@ -7740,15 +7982,12 @@ def set_user_ai(uid: int, pid: str | None, model: str | None) -> None:
 
 
 def premium_models() -> list[tuple[str, str, str]]:
-    """Каталог моделей для личного выбора: (провайдер, модель, название). Только доступные по ключам."""
-    seen, out = set(), []
-    for sec in ("chat", "fast", "code", "think"):
-        for it in AI_SECTIONS.get(sec, {}).get("items", []):
-            if ais_lock(sec, it) or (it[0], it[1]) in seen:
-                continue
-            seen.add((it[0], it[1]))
-            out.append((it[0], it[1], it[2]))
-    return out
+    """Доступные для личного выбора модели: (провайдер, модель, подпись), сгруппированы по названиям."""
+    order = [code for code, _, _ in BRANDS]
+    items = sorted((i for i in model_catalog() if not i["lock"]), key=lambda i: order.index(i["brand"]))
+    return [(i["pid"], i["model"],
+             f"{BRAND_NAMES[i['brand']].split()[0]} {i['title']} {i['price'].split()[0]}"
+             + (" 👑" if i["pid"] == "opus" else "")) for i in items]
 
 
 async def _dm(uid: int, text: str, kb: InlineKeyboardMarkup | None = None) -> bool:
@@ -7801,22 +8040,24 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 
 def upm_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     pick = user_ai_pick(uid)
-    items = premium_models()
     if pick:
-        cur = f"{html_escape(AI_PROVIDERS[pick[0]]['label'])} · <code>{html_escape(pick[1])}</code>"
+        cur = f"<code>{html_escape(pick[1])}</code> · {html_escape(AI_PROVIDERS[pick[0]]['label'])}"
     else:
         cur = "как у бота (общий выбор)"
     text = (f"🧠 <b>Твоя модель</b>\n\nСейчас: {cur}\n\n"
-            "Выбор действует только на твои запросы. Своя модель по ID: "
-            "<code>/model провайдер модель</code>\n"
-            f"Провайдеры: <code>{', '.join(k for k, v in AI_PROVIDERS.items() if v['key'])}</code>")
-    rows = []
-    for i, (pid, model, title) in enumerate(items):
-        mark = "✅ " if pick == (pid, model) else ""
-        rows.append([btn(f"{mark}{title}"[:60], f"pm:{i}")])
+            "Выбери, чья модель тебе нужна. Выбор действует только на твои запросы.\n\n"
+            "💎 Выбирать модель могут только Premium и админы\n"
+            "👑 Claude Opus: только админы и Premium, есть лимит\n"
+            "🆓 / 💲 внутри показано, бесплатная модель или платная (для тебя всё входит в Premium)\n"
+            "🔒 пока не подключена")
+    rows = brand_rows("pm:b", brand_of(pick[1]) if pick else None)
     rows.append([btn("♻️ Как у бота", "pm:reset")])
     rows.append([btn("⬅️ Назад", "pr:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def user_brand_view(uid: int, brand: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    return brand_view(brand, page, user_ai_pick(uid), is_panel_admin(uid), "pm:b", "pm:s", "pr:model")
 
 
 def grant_text(days: int, until: float) -> str:
@@ -7939,18 +8180,24 @@ async def on_model_cb(cq: CallbackQuery) -> None:
     if cq.message is None or not has_full_ai(uid):
         await cq.answer("Нужен Premium", show_alert=True)
         return
-    arg = cq.data.split(":", 1)[1]
-    notice = None
-    if arg == "reset":
+    parts = cq.data.split(":")
+    act, notice = parts[1], None
+    if act == "reset":
         set_user_ai(uid, None, None)
         notice = "Как у бота"
-    elif arg.isdigit():
-        items = premium_models()
-        if int(arg) < len(items):
-            pid, model, title = items[int(arg)]
-            set_user_ai(uid, pid, model)
-            notice = f"Выбрано: {title}"
-    await edit_panel(cq, *upm_view(uid))
+        await edit_panel(cq, *upm_view(uid))
+    elif act == "b" and len(parts) == 4 and parts[3].isdigit():
+        await edit_panel(cq, *user_brand_view(uid, parts[2], int(parts[3])))
+    elif act == "s" and len(parts) == 4:
+        it = find_model(parts[3])
+        if not it or it["lock"]:
+            notice = "Эта модель пока не подключена"
+        else:
+            set_user_ai(uid, it["pid"], it["model"])
+            notice = f"Выбрано: {it['title']}"[:190]
+        await edit_panel(cq, *user_brand_view(uid, parts[2], 0))
+    else:                                  # кнопки из старого сообщения
+        await edit_panel(cq, *upm_view(uid))
     await cq.answer(notice)
 
 
@@ -8322,6 +8569,7 @@ async def on_private_text(m: Message) -> None:
         await code_answer(m, m.text)
         return
 
+    log_request(m.from_user.id, "💬 Чат с ботом", m.text)
     hist = chat_history[m.chat.id]
     hist.append({"role": "user", "content": m.text})
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
@@ -8469,6 +8717,7 @@ async def handle_private_photo(m: Message, fid: str) -> None:
         await m.answer(f"⏳ Подожди ещё {left} сек.")
         return
     edit_last[uid] = time.time()
+    log_request(uid, "🖼 Фото", prompt)
     status = await m.answer("🖼 Редактирую фото...")
     await bot.send_chat_action(m.chat.id, ChatAction.UPLOAD_PHOTO)
     try:
@@ -8957,7 +9206,7 @@ def run_webhook() -> None:
     _ny_setup(app)                                                  # NY
     import ccapp
     ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS, cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel,
-                 cc_settings, cc_setsettings, cc_admin, cc_adminact)
+                 cc_settings, cc_setsettings, cc_admin, cc_adminact, log_fn=log_request)
     SimpleRequestHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET
     ).register(app, path=WEBHOOK_PATH)

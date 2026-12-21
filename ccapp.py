@@ -61,7 +61,7 @@ def _user(init_data: str, token: str) -> dict | None:
 
 
 def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, providers, profile_fn=None, invoice_fn=None, trial_fn=None,
-          models_fn=None, setmodel_fn=None, settings_fn=None, setset_fn=None, admin_fn=None, adminact_fn=None) -> None:
+          models_fn=None, setmodel_fn=None, settings_fn=None, setset_fn=None, admin_fn=None, adminact_fn=None, log_fn=None) -> None:
     async def page(_: web.Request) -> web.Response:
         return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-cache"})
 
@@ -131,6 +131,8 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
                 if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")]
         if not msgs or msgs[-1]["role"] != "user":
             return web.json_response({"ok": False, "error": "Пустой запрос"})
+        if log_fn:
+            log_fn(uid, "🖥 Claude Code", msgs[-1]["content"])
         answer = await ask_ai(msgs, SYSTEM, uid=uid, timeout=180, task="code")
         if answer.startswith("⚠️"):
             return web.json_response({"ok": False, "error": answer.lstrip("⚠️ ")[:300]})
