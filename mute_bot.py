@@ -4511,13 +4511,15 @@ async def on_prem_menu_btn(m: Message) -> None:
         await m.answer("🔒 Эта кнопка — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
         await m.answer("⌨️ Меню обновлено", reply_markup=main_kb(uid))
         return
+    if t == BTN_PROV:
+        only_working.pop(uid, None)          # свежее открытие — снова все модели
     if t == BTN_USAGE:
         await on_usage(m)
         return
     if t == BTN_REF:
         await on_ref(m)
         return
-    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: providers_view, BTN_PERSONA: persona_view,
+    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: upm_view, BTN_PERSONA: persona_view,
                 BTN_MEM: mem_view}[t](uid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -5440,7 +5442,7 @@ probe_cache: dict[str, tuple[float, list[str]]] = {}   # провайдер -> (
 PROBE_TTL = 1800                                          # сек, как долго помним результат проверки
 
 
-async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: str) -> str:
+async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: str, strict: bool = False) -> str:
     """Пробный запрос в 1 слово. 'ok' — отвечает, 'bad' — платная/нет доступа/нет модели,
     'auth' — ключ не принят."""
     token_field = "max_tokens"
@@ -5481,9 +5483,9 @@ async def probe_model(sess: aiohttp.ClientSession, cfg: dict, pid: str, model: s
             if attempt < 2:
                 await asyncio.sleep(3)        # просто частота запросов — подождём и повторим
                 continue
-            return "ok"
+            return "bad" if strict else "ok"
         if status in (500, 502, 503, 504) and any(k in text for k in ("demand", "overload", "unavailable")):
-            return "ok"                       # временная перегрузка, модель в принципе рабочая
+            return "bad" if strict else "ok"  # временная перегрузка, модель в принципе рабочая
         return "bad"                          # 402/403/404/410 и прочее: платная или недоступна
     return "bad"
 
@@ -6032,8 +6034,78 @@ def model_card(it: dict, mark: str, admin: bool) -> str:
     return text
 
 
-def brand_rows(prefix: str, current: str | None) -> list:
+only_working: dict[int, tuple[float, set[str]]] = {}   # кто нажал «Оставить рабочие»: (когда, ключи моделей)
+_check_task: asyncio.Task | None = None
+_check_jobs: set = set()
+
+
+def shown_models(uid: int) -> list[dict]:
     items = model_catalog()
+    if uid in only_working:
+        items = [i for i in items if i["key"] in only_working[uid][1]]
+    return items
+
+
+async def _probe_all() -> set[str]:
+    sem = asyncio.Semaphore(5)
+    async with aiohttp.ClientSession() as sess:
+        async def one(it: dict) -> str | None:
+            pid, model = it["pid"], it["model"]
+            cfg = dict(AI_PROVIDERS[pid], model=model)
+            async with sem:
+                for _, key in ai_key_attempts(pid, cfg, None)[:3]:
+                    try:
+                        res = await asyncio.wait_for(
+                            probe_model(sess, dict(cfg, key=key), pid, model, strict=True), 40)
+                    except Exception:
+                        res = "bad"
+                    if res == "ok":
+                        return it["key"]
+            return None
+        found = await asyncio.gather(*(one(i) for i in model_catalog() if not i["lock"]))
+    return {k for k in found if k}
+
+
+async def check_models() -> set[str]:
+    """Проверяет заново при каждом нажатии; если проверка уже идёт, ждём её, а не запускаем вторую."""
+    global _check_task
+    if _check_task is None or _check_task.done():
+        _check_task = asyncio.create_task(_probe_all())
+    return await asyncio.shield(_check_task)
+
+
+def start_check(cq: CallbackQuery, uid: int, admin: bool) -> None:
+    async def run() -> None:
+        try:
+            await edit_panel(cq, "⏳ <b>Проверяю модели…</b>\nЭто может занять до минуты.",
+                             InlineKeyboardMarkup(inline_keyboard=[]))
+            only_working[uid] = (time.time(), await check_models())
+            await edit_panel(cq, *(aip_view(uid) if admin else upm_view(uid)))
+        except Exception as e:
+            print("Проверка моделей не удалась:", e)
+            await edit_panel(cq, *(aip_view(uid) if admin else upm_view(uid)))
+    job = asyncio.create_task(run())
+    _check_jobs.add(job)
+    job.add_done_callback(_check_jobs.discard)
+
+
+def check_row(uid: int, prefix: str) -> list:
+    return [btn("👁 Показать все", f"{prefix}all") if uid in only_working
+            else btn("✅ Оставить рабочие", f"{prefix}chk")]
+
+
+def check_note(uid: int) -> str:
+    if uid not in only_working:
+        return ""
+    when, keys = only_working[uid]
+    hhmm = datetime.fromtimestamp(when, ADMIN_TZ).strftime("%H:%M")
+    if not keys:
+        return f"\n\n⚠️ Проверено в {hhmm}: сейчас ни одна модель не ответила."
+    return f"\n\n✅ Проверено в {hhmm}: показаны только отвечающие ({len(keys)})."
+
+
+def brand_rows(prefix: str, current: str | None, uid: int) -> list:
+    items = shown_models(uid)
     buttons = []
     for code, name, _ in BRANDS:
         group = [i for i in items if i["brand"] == code]
@@ -6045,8 +6117,8 @@ def brand_rows(prefix: str, current: str | None) -> list:
 
 
 def brand_view(brand: str, page: int, current: tuple | None, admin: bool,
-               page_prefix: str, pick_prefix: str, back: str) -> tuple[str, InlineKeyboardMarkup]:
-    group = sorted((i for i in model_catalog() if i["brand"] == brand), key=lambda i: bool(i["lock"]))
+               page_prefix: str, pick_prefix: str, back: str, uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    group = sorted((i for i in shown_models(uid) if i["brand"] == brand), key=lambda i: bool(i["lock"]))
     pages = max(1, -(-len(group) // BRAND_PAGE))
     page = min(max(page, 0), pages - 1)
     text = f"<b>{BRAND_NAMES.get(brand, 'Модели')}</b>\n"
@@ -6073,19 +6145,20 @@ def find_model(key: str) -> dict | None:
     return next((i for i in model_catalog() if i["key"] == key), None)
 
 
-def admin_brand_view(brand: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+def admin_brand_view(brand: str, page: int, uid: int) -> tuple[str, InlineKeyboardMarkup]:
     return brand_view(brand, page, (current_ai_id(), current_ai()["model"]), True,
-                      "adm:aib", "adm:aibm", "adm:aip")
+                      "adm:aib", "adm:aibm", "adm:aipl", uid)
 
 
-def aip_view() -> tuple[str, InlineKeyboardMarkup]:
+def aip_view(uid: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     cur = current_ai()
     text = (f"🧠 <b>ИИ для бота</b>\n\nСейчас: <b>{html_escape(cur['model'])}</b>\n"
             f"через {html_escape(cur['label'])}\n\n"
             "Выбери, чья модель будет отвечать всем. 🔒 — нет ключа. "
             "Claude получают только админы и Premium, остальным отвечает основной ИИ. "
-            "Расшифровка голосовых всегда идёт через Groq.")
-    rows = brand_rows("adm:aib", brand_of(cur["model"]))
+            "Расшифровка голосовых всегда идёт через Groq." + check_note(uid))
+    rows = brand_rows("adm:aib", brand_of(cur["model"]), uid)
+    rows.append(check_row(uid, "adm:ai"))
     rows.append([btn("📚 Модели по задачам (код, картинки…)", "adm:aic")])
     rows.append([btn("🧪 Проверить текущий", "adm:aipt")])
     rows.append([btn("🎛 Все рабочие модели", "adm:aim")])
@@ -7227,7 +7300,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
                "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
                "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
-               "adv", "advt", "advc", "advgo", "aib", "aibm", "rq", "rqu", "rqd"):
+               "adv", "advt", "advc", "advgo", "aib", "aibm", "aichk", "aiall", "aipl", "rq", "rqu", "rqd"):
         need = "main"
     elif act in ("ul", "find", "blk", "blks", "blkx") or (act == "u" and arg != "g"):
         need = "users"
@@ -7595,7 +7668,8 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                              InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ В меню", "adm:menu")]]))
 
     elif act == "aip":
-        await show(aip_view())
+        only_working.pop(cq.from_user.id, None)
+        await show(aip_view(cq.from_user.id))
 
     elif act == "aips":
         cfg = AI_PROVIDERS.get(arg)
@@ -7604,10 +7678,19 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         else:
             set_ai_choice(arg)
             notice = f"Выбрано: {cfg['label']}"
-        await show(aip_view())
+        await show(aip_view(cq.from_user.id))
+
+    elif act == "aichk":
+        notice = "Проверяю…"
+        start_check(cq, cq.from_user.id, True)
+
+    elif act in ("aiall", "aipl"):
+        if act == "aiall":
+            only_working.pop(cq.from_user.id, None)
+        await show(aip_view(cq.from_user.id))
 
     elif act == "aib":
-        await show(admin_brand_view(arg, int(parts[3])))
+        await show(admin_brand_view(arg, int(parts[3]), cq.from_user.id))
 
     elif act == "aibm":
         it = find_model(parts[3])
@@ -7621,7 +7704,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             set_ai_choice(it["pid"])
             set_ai_model(it["pid"], it["model"])
             notice = f"Выбрано: {it['title']}"[:190]
-        await show(admin_brand_view(arg, 0))
+        await show(admin_brand_view(arg, 0, cq.from_user.id))
 
     elif act == "aipt":
         await cq.answer("Проверяю, до минуты…")
@@ -7659,10 +7742,10 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         if act == "aimr":
             set_ai_model(current_ai_id(), None)
             notice = "Модель по умолчанию"
-            await show(aip_view())
+            await show(aip_view(cq.from_user.id))
         elif not pick or pick[0] != current_ai_id():
             notice = "Список устарел — открой «Выбрать модель» заново"
-            await show(aip_view())
+            await show(aip_view(cq.from_user.id))
         elif act == "aimp":
             await show(model_view(admin_id, int(arg) if arg.isdigit() else 0))
         else:
@@ -7670,7 +7753,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
             if 0 <= idx < len(pick[1]):
                 set_ai_model(pick[0], pick[1][idx])
                 notice = "Выбрано: " + pick[1][idx][:150]
-                await show(aip_view())
+                await show(aip_view(cq.from_user.id))
             else:
                 notice = "Модель не найдена"
 
@@ -8127,15 +8210,16 @@ def upm_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
             "👥 Модели доступны всем\n"
             "👑 Claude Opus: только админы и Premium, есть лимит\n"
             "🆓 / 💲 внутри показано, бесплатная модель или платная (доплачивать не нужно)\n"
-            "🔒 пока не подключена")
-    rows = brand_rows("pm:b", brand_of(pick[1]) if pick else None)
+            "🔒 пока не подключена" + check_note(uid))
+    rows = brand_rows("pm:b", brand_of(pick[1]) if pick else None, uid)
+    rows.append(check_row(uid, "pm:"))
     rows.append([btn("♻️ Как у бота", "pm:reset")])
     rows.append([btn("⬅️ Назад", "pr:menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def user_brand_view(uid: int, brand: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
-    return brand_view(brand, page, user_ai_pick(uid), is_panel_admin(uid), "pm:b", "pm:s", "pr:model")
+    return brand_view(brand, page, user_ai_pick(uid), is_panel_admin(uid), "pm:b", "pm:s", "pm:list", uid)
 
 
 def grant_text(days: int, until: float) -> str:
@@ -8203,6 +8287,7 @@ async def on_model_cmd(m: Message, command: CommandObject) -> None:
         await m.answer(f"✅ Теперь отвечает {cfg['label']} · {model}\nЕсли будет ошибка 404 — такой модели у сервиса нет, "
                        "выбери другую или /model reset.")
     else:
+        only_working.pop(uid, None)
         text, kb = upm_view(uid)
         await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -8219,6 +8304,7 @@ async def on_premium_cb(cq: CallbackQuery) -> None:
         await edit_panel(cq, *premium_view(uid))
         await cq.answer()
     elif act == "model":
+        only_working.pop(uid, None)
         await edit_panel(cq, *upm_view(uid))
         await cq.answer()
     elif act == "trial":
@@ -8256,7 +8342,14 @@ async def on_model_cb(cq: CallbackQuery) -> None:
         return
     parts = cq.data.split(":")
     act, notice = parts[1], None
-    if act == "reset":
+    if act == "chk":
+        notice = "Проверяю…"
+        start_check(cq, uid, False)
+    elif act in ("all", "list"):
+        if act == "all":
+            only_working.pop(uid, None)
+        await edit_panel(cq, *upm_view(uid))
+    elif act == "reset":
         set_user_ai(uid, None, None)
         notice = "Как у бота"
         await edit_panel(cq, *upm_view(uid))
