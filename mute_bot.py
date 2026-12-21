@@ -4610,11 +4610,25 @@ def _tut_draw(arg: str, uname: str, name: str) -> bytes:
     return make_tutorial_slide(int(arg), uname, name)
 
 
+TUT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def tut_path(arg: str) -> str:
+    """Готовый файл экрана: tut_menu.jpg, tut_0.jpg, tut_g_code.gif …"""
+    return os.path.join(TUT_DIR, f"tut_{arg.replace(':', '_')}.{'gif' if arg.startswith('g:') else 'jpg'}")
+
+
+def tut_available(arg: str) -> bool:
+    return os.path.exists(tut_path(arg)) or gfx_ready()
+
+
 async def _tut_file(arg: str, uname: str, name: str):
     key = (arg, uname)
     if key in _tut_fid:
         return _tut_fid[key]
-    if key not in _tut_bytes:
+    if os.path.exists(tut_path(arg)):
+        return FSInputFile(tut_path(arg))
+    if key not in _tut_bytes:                  # файла нет — рисуем на лету
         _tut_bytes[key] = await asyncio.to_thread(_tut_draw, arg, uname, name)
     ext = "gif" if arg.startswith("g:") else "jpg"
     return BufferedInputFile(_tut_bytes[key], filename=f"tutorial_{arg.replace(':', '_')}.{ext}")
@@ -4629,26 +4643,11 @@ def _tut_remember(arg: str, uname: str, msg) -> None:
         _tut_bytes.pop((arg, uname), None)
 
 
-async def warm_tutorial() -> None:
-    """Заранее рисуем все экраны после запуска, чтобы обучение открывалось сразу."""
-    if not gfx_ready():
-        return
-    try:
-        me = await bot.me()
-        uname = me.username or "bot"
-        screens = ["menu", "use"] + [str(i) for i in range(TUT_COUNT)] + [f"g:{k}" for k in howto.TOPICS]
-        for arg in screens:
-            if (arg, uname) not in _tut_fid and (arg, uname) not in _tut_bytes:
-                _tut_bytes[(arg, uname)] = await asyncio.to_thread(_tut_draw, arg, uname, me.full_name)
-    except Exception as e:
-        print("Обучение: не удалось подготовить картинки:", e)
-
-
 async def send_tutorial(chat_id: int, arg: str = "menu") -> None:
     me = await bot.me()
     uname = me.username or "bot"
     text, kb = tut_screen(arg, uname)
-    if gfx_ready():
+    if tut_available(arg):
         try:
             media = await _tut_file(arg, uname, me.full_name)
             send = bot.send_animation if arg.startswith("g:") else bot.send_photo
@@ -4673,7 +4672,7 @@ async def on_tut_cb(cq: CallbackQuery) -> None:
     if cq.message is None:
         return
     if not (cq.message.photo or cq.message.animation):
-        if cq.message.text and not gfx_ready():
+        if cq.message.text and not tut_available(arg):
             me = await bot.me()
             text, kb = tut_screen(arg, me.username or "bot")
             await edit_panel(cq, START_SECTIONS["connect"][1] if arg.isdigit() else text, kb)
@@ -9261,9 +9260,6 @@ WEBHOOK_PATH = "/webhook"
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (TOKEN or "x:secret").split(":")[-1]
 
 
-_keep_tasks: list = []   # ссылки на фоновые задачи, чтобы их не удалил сборщик мусора
-
-
 async def on_startup(bot: Bot) -> None:
     await bot.set_webhook(
         f"{WEBHOOK_BASE.rstrip('/')}{WEBHOOK_PATH}",
@@ -9271,7 +9267,6 @@ async def on_startup(bot: Bot) -> None:
         allowed_updates=dp.resolve_used_update_types(),
     )
     await restore_usage()
-    _keep_tasks.append(asyncio.create_task(warm_tutorial()))
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
@@ -9300,7 +9295,6 @@ async def run_polling() -> None:
     _ny_setup()                                                     # NY
     await bot.delete_webhook()
     await restore_usage()
-    _keep_tasks.append(asyncio.create_task(warm_tutorial()))
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
