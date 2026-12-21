@@ -45,7 +45,7 @@
 
 Требования: Python 3.10+, aiogram 3.20+, edge-tts  (pip install -U aiogram edge-tts huggingface_hub)
 Переменные окружения: BOT_TOKEN, AI_API_KEY, AI_API_URL, AI_MODEL
-Необязательные запасные ИИ (выбираются в админ-панели → 🧠 ИИ-провайдер):
+Необязательные запасные ИИ (выбираются в админ-панели → 🧠 Выбор ИИ):
   GEMINI_API_KEY, OPENAI_API_KEY, SAMBANOVA_API_KEY, NVIDIA_API_KEY, CEREBRAS_API_KEY,
   OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPUS_API_KEY (+ *_MODEL при желании)
   Opus Proxy (opus.abhibots.com): OPUS_API_KEY, OPUS_API_URL, OPUS_MODEL
@@ -4441,13 +4441,14 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.types import InputMediaAnimation, InputMediaPhoto
 
 BTN_OPUS = "🎼 Лимит Claude"
-BTN_PROV = "🧠 Провайдеры"
+BTN_PROV = "🧠 Выбор ИИ"
+BTN_PROV_OLD = "🧠 Провайдеры"      # у кого клавиатура ещё старая, кнопка тоже работает
 BTN_PERSONA = "🎭 Характер ИИ"
 BTN_USAGE = "📈 Мой расход"
 BTN_REF = "🤝 Пригласить друзей"
 BTN_MEM = "🧠 Память ИИ"
 BTN_TUT = "📖 Обучение"
-PREM_MENU_BTNS = {BTN_OPUS, BTN_PROV, BTN_PERSONA, BTN_USAGE, BTN_REF, BTN_MEM}
+PREM_MENU_BTNS = {BTN_OPUS, BTN_PROV, BTN_PROV_OLD, BTN_PERSONA, BTN_USAGE, BTN_REF, BTN_MEM}
 
 PROMO_ENABLED = os.getenv("PROMO_ENABLED", "1") == "1"
 PROMO_HOURS = sorted({int(x) for x in os.getenv("PROMO_HOURS", "12,19").replace(" ", "").split(",")
@@ -4503,6 +4504,8 @@ def providers_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 async def on_prem_menu_btn(m: Message) -> None:
     uid, t = m.from_user.id, m.text
     admin_wait.pop(uid, None)
+    if t == BTN_PROV_OLD:
+        t = BTN_PROV
     if t == BTN_TUT:
         await send_tutorial(m.chat.id)
         return
@@ -5377,7 +5380,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     if newyear:                                                     # NY
         items.extend(newyear.menu_items())                          # NY
     if is_main(uid):
-        items.append((None, "🧠 ИИ-провайдер", "adm:aip"))
+        items.append((None, "🧠 Выбор ИИ", "adm:aip"))
         items.append((None, "💎 Premium", "adm:pa"))
         items.append((None, "🛡 Админы", "adm:ads"))
         items.append((None, "📝 Запросы пользователей", "adm:rq:0"))
@@ -5598,7 +5601,7 @@ def model_view(admin_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 
-# ---------- Каталог «Модели по задачам» (кнопка 🧠 ИИ-провайдер → 📚 Модели по задачам) ----------
+# ---------- Каталог «Модели по задачам» (кнопка 🧠 Выбор ИИ → 📚 Модели по задачам) ----------
 # Это подсказки: названия моделей у сервисов меняются. Если какая-то перестала работать — просто
 # поправь строку здесь (pid — ключ из AI_PROVIDERS, model — точное имя модели у сервиса).
 # kind: "text" — чат-модель (переключает провайдера и модель), "media" — модель картинок/правки фото,
