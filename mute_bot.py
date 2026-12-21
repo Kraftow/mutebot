@@ -443,7 +443,7 @@ HELP_TEXT = (
     ".объясни ответом на сообщение — объяснение придёт в чат с ботом\n"
     ".исправь — исправить ошибки в твоём последнем сообщении\n"
     ".курс — курсы валют и крипты\n"
-    "/premium — подписка: все модели, /model, /persona, /usage, /ref, /promo\n"
+    "/premium — подписка: Claude Opus, /persona, /usage, /ref, /promo\n"
     "/ads — включить/выключить рекламу Premium\n"
     ".итог — 💎 пересказ переписки (Premium)\n"
     ".перевод [язык] — 💎 перевод сообщения (Premium)\n"
@@ -801,7 +801,7 @@ async def ask_ai(messages: list[dict], system: str, uid: int | None = None,
         print("Модель для задачи", task, "недоступна, возвращаю общий ИИ:", ans[:160])
         set_ai_task(task, None)
         ans = await _ask_ai_once(messages, system, uid, timeout, None)
-    if (ans.startswith("⚠️") and uid and has_full_ai(uid) and not _skip_pick.get()
+    if (ans.startswith("⚠️") and uid and not _skip_pick.get()
             and (user_ai_pick(uid) or ai_for(task)[0] == "opus")):
         # Premium: выбранная модель не ответила (ошибка, лимит, очередь) — автоматически берём общий ИИ
         print("Запасной ИИ для", uid, ":", ans[:120])
@@ -827,7 +827,7 @@ async def _ask_ai_once(messages: list[dict], system: str, uid: int | None = None
         pid = pick[0]
         cfg = dict(AI_PROVIDERS[pid])
         cfg["model"] = pick[1]
-    if pid == "opus" and (_skip_pick.get() or not (uid and has_full_ai(uid))):
+    if is_opus(pid, cfg["model"]) and (_skip_pick.get() or not (uid and has_full_ai(uid))):
         # Opus Proxy — для админов, главных админов и Premium; остальным отвечает основной ИИ
         pid = "main"
         cfg = dict(AI_PROVIDERS["main"])
@@ -3891,6 +3891,8 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         rows.append([KeyboardButton(text=BTN_PERSONA), KeyboardButton(text=BTN_USAGE)])
         rows.append([KeyboardButton(text=BTN_MEM)]
                     + ([KeyboardButton(text=BTN_REF)] if REF_DAYS > 0 else []))
+    else:
+        rows.append([KeyboardButton(text=BTN_PROV)])
     kb_shown.add(uid)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
@@ -4489,7 +4491,8 @@ def providers_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     cur = (f"{html_escape(AI_PROVIDERS[pick[0]]['label'])} · <code>{html_escape(pick[1])}</code>"
            if pick else "как у бота (общий выбор)")
     text = ("🧠 <b>Провайдеры ИИ</b>\n\n" + ("\n".join(lines) or "Пока нет подключённых провайдеров") +
-            f"\n\nТвой выбор: {cur}\n\nСвоя модель по ID: <code>/model провайдер модель</code>")
+            f"\n\nТвой выбор: {cur}"
+            + ("\n\nСвоя модель по ID: <code>/model провайдер модель</code>" if has_full_ai(uid) else ""))
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [btn("🧠 Выбрать модель", "pr:model")], [btn("♻️ Как у бота", "pm:reset")]])
     return text, kb
@@ -4502,7 +4505,7 @@ async def on_prem_menu_btn(m: Message) -> None:
     if t == BTN_TUT:
         await send_tutorial(m.chat.id)
         return
-    if not has_full_ai(uid):                      # подписка кончилась, а кнопки у человека остались
+    if t != BTN_PROV and not has_full_ai(uid):    # подписка кончилась, а кнопки у человека остались
         text, kb = premium_view(uid)
         await m.answer("🔒 Эта кнопка — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
         await m.answer("⌨️ Меню обновлено", reply_markup=main_kb(uid))
@@ -5948,8 +5951,8 @@ def model_card(it: dict, mark: str, admin: bool) -> str:
     cfg = AI_PROVIDERS[it["pid"]]
     text = (f"\n{mark}<b>{html_escape(it['title'][:60])}</b>\n"
             f"через {html_escape(cfg['label'])} · {it['price']}\n")
-    text += ("👑 только админы и Premium (есть лимит)\n" if it["pid"] == "opus"
-             else "💎 выбрать могут Premium и админы\n")
+    text += ("👑 только админы и Premium\n" if is_opus(it["pid"], it["model"])
+             else "👥 доступна всем\n")
     sp = it["sp"]
     if sp:
         text += (f"⚡ скорость {'●' * sp[0]}{'○' * (3 - sp[0])} · 🧠 ум {'●' * sp[1]}{'○' * (3 - sp[1])}\n"
@@ -7960,12 +7963,21 @@ def revoke_premium(uid: int) -> bool:
     return had
 
 
+def is_opus(pid: str, model: str) -> bool:
+    return pid == "opus" or "opus" in (model or "").lower()
+
+
+def model_allowed(uid: int, pid: str, model: str) -> bool:
+    """Любую модель выбирают все, Claude Opus — только Premium и админы."""
+    return not is_opus(pid, model) or has_full_ai(uid)
+
+
 def user_ai_pick(uid: int | None) -> tuple[str, str] | None:
     """Личный выбор провайдера и модели (только пока есть доступ и ключ провайдера на месте)."""
-    if not uid or not has_full_ai(uid):
+    if not uid:
         return None
     c = prem()["choice"].get(str(uid))
-    if not c:
+    if not c or not model_allowed(uid, c.get("pid"), c.get("model")):
         return None
     cfg = AI_PROVIDERS.get(c.get("pid"))
     if not cfg or not cfg["key"] or not c.get("model"):
@@ -7987,7 +7999,7 @@ def premium_models() -> list[tuple[str, str, str]]:
     items = sorted((i for i in model_catalog() if not i["lock"]), key=lambda i: order.index(i["brand"]))
     return [(i["pid"], i["model"],
              f"{BRAND_NAMES[i['brand']].split()[0]} {i['title']} {i['price'].split()[0]}"
-             + (" 👑" if i["pid"] == "opus" else "")) for i in items]
+             + (" 👑" if is_opus(i["pid"], i["model"]) else "")) for i in items]
 
 
 async def _dm(uid: int, text: str, kb: InlineKeyboardMarkup | None = None) -> bool:
@@ -8010,7 +8022,7 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "💎 <b>Premium</b>\n\n" + status + "\n\n"
         "<b>Что входит:</b>\n"
-        "• 🧠 <b>Все провайдеры и модели</b>: Claude Opus, Gemini, GPT, DeepSeek, Llama и др. — /model\n"
+        "• 🧠 <b>Claude Opus</b> в выборе моделей (остальные модели доступны всем) — /model\n"
         "• 🔧 Любая своя модель по ID: <code>/model провайдер модель</code>\n"
         "• ♾ <b>Без дневного лимита</b> запросов к ИИ"
         + (f" (бесплатно — {FREE_DAILY_REQUESTS} в день)" if FREE_DAILY_REQUESTS > 0 else "") + "\n"
@@ -8033,8 +8045,7 @@ def premium_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     if (PREMIUM_TRIAL_DAYS > 0 and uid not in prem()["trial_used"] and not is_premium(uid)
             and not is_panel_admin(uid)):
         rows.append([btn(f"🎁 Попробовать бесплатно ({PREMIUM_TRIAL_DAYS} дн.)", "pr:trial")])
-    if has_full_ai(uid):
-        rows.append([btn("🧠 Выбрать модель", "pr:model")])
+    rows.append([btn("🧠 Выбрать модель", "pr:model")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -8046,9 +8057,9 @@ def upm_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         cur = "как у бота (общий выбор)"
     text = (f"🧠 <b>Твоя модель</b>\n\nСейчас: {cur}\n\n"
             "Выбери, чья модель тебе нужна. Выбор действует только на твои запросы.\n\n"
-            "💎 Выбирать модель могут только Premium и админы\n"
+            "👥 Модели доступны всем\n"
             "👑 Claude Opus: только админы и Premium, есть лимит\n"
-            "🆓 / 💲 внутри показано, бесплатная модель или платная (для тебя всё входит в Premium)\n"
+            "🆓 / 💲 внутри показано, бесплатная модель или платная (доплачивать не нужно)\n"
             "🔒 пока не подключена")
     rows = brand_rows("pm:b", brand_of(pick[1]) if pick else None)
     rows.append([btn("♻️ Как у бота", "pm:reset")])
@@ -8107,10 +8118,6 @@ async def on_promo(m: Message, command: CommandObject) -> None:
 @dp.message(Command("model"), F.chat.type == "private")
 async def on_model_cmd(m: Message, command: CommandObject) -> None:
     uid = m.from_user.id
-    if not has_full_ai(uid):
-        text, kb = premium_view(uid)
-        await m.answer("🔒 Выбор модели — для Premium.\n\n" + text, reply_markup=kb, parse_mode="HTML")
-        return
     args = (command.args or "").split()
     if args and args[0].lower() in ("reset", "сброс"):
         set_user_ai(uid, None, None)
@@ -8121,6 +8128,9 @@ async def on_model_cmd(m: Message, command: CommandObject) -> None:
         if not cfg or not cfg["key"]:
             avail = ", ".join(k for k, v in AI_PROVIDERS.items() if v["key"])
             await m.answer(f"⚠️ Нет такого провайдера. Доступны: {avail}")
+            return
+        if not has_full_ai(uid):
+            await m.answer("🔒 Своя модель по ID — для Premium. Выбери модель из списка: /model")
             return
         set_user_ai(uid, pid, model)
         await m.answer(f"✅ Теперь отвечает {cfg['label']} · {model}\nЕсли будет ошибка 404 — такой модели у сервиса нет, "
@@ -8142,9 +8152,6 @@ async def on_premium_cb(cq: CallbackQuery) -> None:
         await edit_panel(cq, *premium_view(uid))
         await cq.answer()
     elif act == "model":
-        if not has_full_ai(uid):
-            await cq.answer("Нужен Premium", show_alert=True)
-            return
         await edit_panel(cq, *upm_view(uid))
         await cq.answer()
     elif act == "trial":
@@ -8165,7 +8172,7 @@ async def on_premium_cb(cq: CallbackQuery) -> None:
         try:
             await bot.send_invoice(
                 chat_id=uid, title=f"Premium · {days} дн.",
-                description="Все провайдеры и модели ИИ, личный выбор модели, Claude Opus.",
+                description="Claude Opus, своя модель по ID и другие возможности Premium.",
                 payload=f"prem:{days}", currency="XTR",
                 prices=[LabeledPrice(label=f"Premium {days} дн.", amount=stars)])
             await cq.answer()
@@ -8177,8 +8184,8 @@ async def on_premium_cb(cq: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("pm:"))
 async def on_model_cb(cq: CallbackQuery) -> None:
     uid = cq.from_user.id
-    if cq.message is None or not has_full_ai(uid):
-        await cq.answer("Нужен Premium", show_alert=True)
+    if cq.message is None:
+        await cq.answer()
         return
     parts = cq.data.split(":")
     act, notice = parts[1], None
@@ -8192,6 +8199,9 @@ async def on_model_cb(cq: CallbackQuery) -> None:
         it = find_model(parts[3])
         if not it or it["lock"]:
             notice = "Эта модель пока не подключена"
+        elif not model_allowed(uid, it["pid"], it["model"]):
+            await cq.answer("👑 Claude Opus — только для Premium и админов: /premium", show_alert=True)
+            return
         else:
             set_user_ai(uid, it["pid"], it["model"])
             notice = f"Выбрано: {it['title']}"[:190]
@@ -8786,7 +8796,7 @@ async def cc_invoice(uid: int, days: int) -> str | None:
         return None
     return await bot.create_invoice_link(
         title=f"Premium · {days} дн.",
-        description="Все провайдеры и модели ИИ, личный выбор модели, Claude Opus.",
+        description="Claude Opus, своя модель по ID и другие возможности Premium.",
         payload=f"prem:{days}", currency="XTR",
         prices=[LabeledPrice(label=f"Premium {days} дн.", amount=stars)])
 
