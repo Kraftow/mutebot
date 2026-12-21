@@ -3982,11 +3982,10 @@ class _Cv:
         from PIL import Image, ImageDraw
         self.w, self.h = w, h
         S = self.S
-        self.img = Image.new("RGB", (w * S, h * S), c1)
-        base = ImageDraw.Draw(self.img)
-        for y in range(h * S):
-            t = y / max(1, h * S - 1)
-            base.line([(0, y), (w * S, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)))
+        column = Image.new("RGB", (1, h * S))
+        column.putdata([tuple(int(c1[i] + (c2[i] - c1[i]) * y / max(1, h * S - 1)) for i in range(3))
+                        for y in range(h * S)])
+        self.img = column.resize((w * S, h * S), Image.NEAREST)
         self.d = ImageDraw.Draw(self.img, "RGBA")
         self._fonts: dict = {}
 
@@ -4048,11 +4047,12 @@ class _Cv:
         x0, y0, x1, y1 = box
         ox, oy = int(x0 - pad), int(y0 - pad)
         lw, lh = int(x1 - x0 + pad * 2), int(y1 - y0 + pad * 2)
-        layer = Image.new("RGBA", (lw * S, lh * S), (0, 0, 0, 0))
+        k = S / 8                                   # тень мягкая — считаем в 8 раз меньшей и растягиваем
+        layer = Image.new("RGBA", (max(1, round(lw * k)), max(1, round(lh * k))), (5, 10, 30, 0))
         ImageDraw.Draw(layer).rounded_rectangle(
-            [pad * S, (pad + dy) * S, (pad + x1 - x0) * S, (pad + dy + y1 - y0) * S],
-            radius=r * S, fill=(5, 10, 30, alpha))
-        layer = layer.filter(ImageFilter.GaussianBlur(blur * S / 2))
+            [pad * k, (pad + dy) * k, (pad + x1 - x0) * k, (pad + dy + y1 - y0) * k],
+            radius=r * k, fill=(5, 10, 30, alpha))
+        layer = layer.filter(ImageFilter.GaussianBlur(blur * k / 2)).resize((lw * S, lh * S), Image.BILINEAR)
         self.img.paste(layer, (ox * S, oy * S), layer)
 
     def pill(self, cx, cy, s, size, fg, bg, bold=True, padx=34, h=None):
@@ -4072,9 +4072,9 @@ class _Cv:
 
     def done(self) -> bytes:
         from PIL import Image
-        out = self.img.resize((self.w, self.h), Image.LANCZOS)
+        out = self.img.reduce(self.S)
         buf = io.BytesIO()
-        out.save(buf, "PNG", optimize=True)
+        out.save(buf, "JPEG", quality=92, subsampling=0)
         return buf.getvalue()
 
 
@@ -4580,13 +4580,27 @@ async def _tut_file(i: int, uname: str, name: str):
         return _tut_fid[key]
     if key not in _tut_bytes:
         _tut_bytes[key] = await asyncio.to_thread(make_tutorial_slide, i, uname, name)
-    return BufferedInputFile(_tut_bytes[key], filename=f"tutorial{i}.png")
+    return BufferedInputFile(_tut_bytes[key], filename=f"tutorial{i}.jpg")
 
 
 def _tut_remember(i: int, uname: str, msg) -> None:
     if isinstance(msg, Message) and msg.photo:
         _tut_fid[(i, uname)] = msg.photo[-1].file_id
         _tut_bytes.pop((i, uname), None)
+
+
+async def warm_tutorial() -> None:
+    """Заранее рисуем все слайды после запуска, чтобы обучение открывалось сразу."""
+    if not gfx_ready():
+        return
+    try:
+        me = await bot.me()
+        uname = me.username or "bot"
+        for i in range(TUT_COUNT):
+            if (i, uname) not in _tut_fid and (i, uname) not in _tut_bytes:
+                _tut_bytes[(i, uname)] = await asyncio.to_thread(make_tutorial_slide, i, uname, me.full_name)
+    except Exception as e:
+        print("Обучение: не удалось подготовить картинки:", e)
 
 
 async def send_tutorial(chat_id: int, i: int = 0) -> None:
@@ -4614,6 +4628,7 @@ async def on_tut_cb(cq: CallbackQuery) -> None:
         await send_tutorial(cq.message.chat.id, i)
         await cq.answer()
         return
+    await cq.answer()
     me = await bot.me()
     uname = me.username or "bot"
     try:
@@ -4624,7 +4639,6 @@ async def on_tut_cb(cq: CallbackQuery) -> None:
         _tut_remember(i, uname, res)
     except TelegramBadRequest:
         pass
-    await cq.answer()
 
 
 # ----- реклама Premium -----
@@ -9193,6 +9207,9 @@ WEBHOOK_PATH = "/webhook"
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (TOKEN or "x:secret").split(":")[-1]
 
 
+_keep_tasks: list = []   # ссылки на фоновые задачи, чтобы их не удалил сборщик мусора
+
+
 async def on_startup(bot: Bot) -> None:
     await bot.set_webhook(
         f"{WEBHOOK_BASE.rstrip('/')}{WEBHOOK_PATH}",
@@ -9200,6 +9217,7 @@ async def on_startup(bot: Bot) -> None:
         allowed_updates=dp.resolve_used_update_types(),
     )
     await restore_usage()
+    _keep_tasks.append(asyncio.create_task(warm_tutorial()))
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
@@ -9228,6 +9246,7 @@ async def run_polling() -> None:
     _ny_setup()                                                     # NY
     await bot.delete_webhook()
     await restore_usage()
+    _keep_tasks.append(asyncio.create_task(warm_tutorial()))
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
