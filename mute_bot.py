@@ -67,6 +67,7 @@ from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
+import howto
 import reqlog
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
@@ -4437,7 +4438,7 @@ def make_premium_anim() -> bytes:
 # Переменные: PROMO_ENABLED=1 (0 — выключить рекламу), PROMO_HOURS="12,19" (часы показа по ADMIN_TZ, 2 раза в день),
 # PROMO_ALL=0 (1 — слать и тем, у кого Premium уже есть), PROMO_OPTOUT=1 (кнопка «не показывать рекламу»).
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.types import InputMediaPhoto
+from aiogram.types import InputMediaAnimation, InputMediaPhoto
 
 BTN_OPUS = "🎼 Лимит Claude"
 BTN_PROV = "🧠 Провайдеры"
@@ -4544,8 +4545,8 @@ def kb_refresh_soon(uid: int, text: str) -> None:
 
 # ----- обучение по подключению (картинки рисуются кодом) -----
 TUT_COUNT = 6
-_tut_bytes: dict[tuple[int, str], bytes] = {}
-_tut_fid: dict[tuple[int, str], str] = {}
+_tut_bytes: dict[tuple[str, str], bytes] = {}
+_tut_fid: dict[tuple[str, str], str] = {}
 
 
 def tut_caption(i: int, uname: str) -> str:
@@ -4566,6 +4567,7 @@ def tut_kb(i: int) -> InlineKeyboardMarkup:
     if i < TUT_COUNT - 1:
         nav.append(btn("Дальше ▶️", f"tut:{i + 1}"))
     rows = [nav]
+    rows.append([btn("⬅️ К выбору обучения", "tut:menu")])
     if i == TUT_COUNT - 1:
         rows.append([btn("💎 Что даёт Premium", "ad:view")])
     url = owner_url()
@@ -4574,71 +4576,122 @@ def tut_kb(i: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _tut_file(i: int, uname: str, name: str):
-    key = (i, uname)
+def tut_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("🔌 Подключение бота", "tut:0")],
+                                                 [btn("📚 Как пользоваться ботом", "tut:use")]])
+
+
+def howto_kb(current: str | None = None) -> InlineKeyboardMarkup:
+    items = [btn(("✅ " if k == current else "") + t[0], f"tut:g:{k}") for k, t in howto.TOPICS.items()]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([btn("⬅️ К выбору обучения", "tut:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tut_screen(arg: str, uname: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Подпись и кнопки экрана: menu, use, g:тема или номер слайда подключения."""
+    if arg == "menu":
+        return "📖 <b>Обучение</b>\nЧто показать?", tut_menu_kb()
+    if arg == "use":
+        return "📚 <b>Как пользоваться ботом</b>\nВыбери тему 👇", howto_kb()
+    if arg.startswith("g:"):
+        return howto.caption(arg[2:], uname), howto_kb(arg[2:])
+    return tut_caption(int(arg), uname), tut_kb(int(arg))
+
+
+def _tut_draw(arg: str, uname: str, name: str) -> bytes:
+    if arg == "menu":
+        return howto.cover(_Cv, "Обучение", ["Подключение бота", "Как пользоваться ботом"])
+    if arg == "use":
+        return howto.cover(_Cv, "Что умеет бот", ["Отвечать и писать код", "Рисовать и менять фото",
+                                                  "Помогать в переписке"])
+    if arg.startswith("g:"):
+        return howto.gif(_Cv, arg[2:], uname)
+    return make_tutorial_slide(int(arg), uname, name)
+
+
+async def _tut_file(arg: str, uname: str, name: str):
+    key = (arg, uname)
     if key in _tut_fid:
         return _tut_fid[key]
     if key not in _tut_bytes:
-        _tut_bytes[key] = await asyncio.to_thread(make_tutorial_slide, i, uname, name)
-    return BufferedInputFile(_tut_bytes[key], filename=f"tutorial{i}.jpg")
+        _tut_bytes[key] = await asyncio.to_thread(_tut_draw, arg, uname, name)
+    ext = "gif" if arg.startswith("g:") else "jpg"
+    return BufferedInputFile(_tut_bytes[key], filename=f"tutorial_{arg.replace(':', '_')}.{ext}")
 
 
-def _tut_remember(i: int, uname: str, msg) -> None:
-    if isinstance(msg, Message) and msg.photo:
-        _tut_fid[(i, uname)] = msg.photo[-1].file_id
-        _tut_bytes.pop((i, uname), None)
+def _tut_remember(arg: str, uname: str, msg) -> None:
+    if not isinstance(msg, Message):
+        return
+    media = msg.animation if arg.startswith("g:") else (msg.photo[-1] if msg.photo else None)
+    if media:
+        _tut_fid[(arg, uname)] = media.file_id
+        _tut_bytes.pop((arg, uname), None)
 
 
 async def warm_tutorial() -> None:
-    """Заранее рисуем все слайды после запуска, чтобы обучение открывалось сразу."""
+    """Заранее рисуем все экраны после запуска, чтобы обучение открывалось сразу."""
     if not gfx_ready():
         return
     try:
         me = await bot.me()
         uname = me.username or "bot"
-        for i in range(TUT_COUNT):
-            if (i, uname) not in _tut_fid and (i, uname) not in _tut_bytes:
-                _tut_bytes[(i, uname)] = await asyncio.to_thread(make_tutorial_slide, i, uname, me.full_name)
+        screens = ["menu", "use"] + [str(i) for i in range(TUT_COUNT)] + [f"g:{k}" for k in howto.TOPICS]
+        for arg in screens:
+            if (arg, uname) not in _tut_fid and (arg, uname) not in _tut_bytes:
+                _tut_bytes[(arg, uname)] = await asyncio.to_thread(_tut_draw, arg, uname, me.full_name)
     except Exception as e:
         print("Обучение: не удалось подготовить картинки:", e)
 
 
-async def send_tutorial(chat_id: int, i: int = 0) -> None:
+async def send_tutorial(chat_id: int, arg: str = "menu") -> None:
     me = await bot.me()
     uname = me.username or "bot"
+    text, kb = tut_screen(arg, uname)
     if gfx_ready():
         try:
-            msg = await bot.send_photo(chat_id, await _tut_file(i, uname, me.full_name),
-                                       caption=tut_caption(i, uname), reply_markup=tut_kb(i), parse_mode="HTML")
-            _tut_remember(i, uname, msg)
+            media = await _tut_file(arg, uname, me.full_name)
+            send = bot.send_animation if arg.startswith("g:") else bot.send_photo
+            msg = await send(chat_id, media, caption=text, reply_markup=kb, parse_mode="HTML")
+            _tut_remember(arg, uname, msg)
             return
         except Exception as e:
             print("Обучение: не удалось отправить картинку:", e)
-    await bot.send_message(chat_id, START_SECTIONS["connect"][1], parse_mode="HTML")   # нет шрифта/Pillow — текстом
+    if arg.isdigit():                      # нет шрифта/Pillow — подключение текстом
+        text = START_SECTIONS["connect"][1]
+    await bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("tut:"))
 async def on_tut_cb(cq: CallbackQuery) -> None:
     arg = cq.data.split(":", 1)[1]
-    if cq.message is None or not arg.isdigit():
-        await cq.answer()
-        return
-    i = max(0, min(int(arg), TUT_COUNT - 1))
-    if not cq.message.photo:                       # нажали в меню /start — присылаем обучение новым сообщением
-        await send_tutorial(cq.message.chat.id, i)
-        await cq.answer()
-        return
+    if arg.isdigit():
+        arg = str(min(int(arg), TUT_COUNT - 1))
+    elif arg not in ("menu", "use") and not (arg.startswith("g:") and arg[2:] in howto.TOPICS):
+        arg = "menu"
     await cq.answer()
+    if cq.message is None:
+        return
+    if not (cq.message.photo or cq.message.animation):
+        if cq.message.text and not gfx_ready():
+            me = await bot.me()
+            text, kb = tut_screen(arg, me.username or "bot")
+            await edit_panel(cq, START_SECTIONS["connect"][1] if arg.isdigit() else text, kb)
+        else:                              # нажали в текстовом меню — присылаем обучение новым сообщением
+            await send_tutorial(cq.message.chat.id, arg)
+        return
     me = await bot.me()
     uname = me.username or "bot"
+    text, kb = tut_screen(arg, uname)
+    kind = InputMediaAnimation if arg.startswith("g:") else InputMediaPhoto
     try:
         res = await bot.edit_message_media(
-            InputMediaPhoto(media=await _tut_file(i, uname, me.full_name), caption=tut_caption(i, uname),
-                            parse_mode="HTML"),
-            chat_id=cq.message.chat.id, message_id=cq.message.message_id, reply_markup=tut_kb(i))
-        _tut_remember(i, uname, res)
-    except TelegramBadRequest:
-        pass
+            kind(media=await _tut_file(arg, uname, me.full_name), caption=text, parse_mode="HTML"),
+            chat_id=cq.message.chat.id, message_id=cq.message.message_id, reply_markup=kb)
+        _tut_remember(arg, uname, res)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            print("Обучение: не удалось переключить экран:", e)
 
 
 # ----- реклама Premium -----
@@ -6876,6 +6929,7 @@ def start_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         text = (title + "Команды работают в твоих личных чатах после подключения бота. "
                 "Это займёт минуту.")
         rows.append([btn("🔌 Как подключить (с картинками)", "tut:0")])
+        rows.append([btn("📚 Как пользоваться ботом", "tut:use")])
     if WEBHOOK_BASE:
         rows.append([InlineKeyboardButton(text="📱 Открыть приложение",
                                           web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))])
@@ -6892,7 +6946,7 @@ def start_list_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     """Полный список разделов (прежнее стартовое меню)."""
     btns = [btn(START_SECTIONS[k][0], f"st:{k}") for k in START_ORDER]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.insert(0, [btn("📖 Обучение с картинками: как подключить", "tut:0")])
+    rows.insert(0, [btn("📖 Обучение с картинками и гифками", "tut:menu")])
     rows.append([btn("📋 Все команды списком", "st:all")])
     rows.append([btn("⬅️ В меню", "st:menu")])
     return "📋 <b>Все разделы</b>\n\nВыбери раздел, и я покажу команды 👇", InlineKeyboardMarkup(inline_keyboard=rows)
