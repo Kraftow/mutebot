@@ -4512,14 +4512,15 @@ async def on_prem_menu_btn(m: Message) -> None:
         await m.answer("⌨️ Меню обновлено", reply_markup=main_kb(uid))
         return
     if t == BTN_PROV:
-        only_working.pop(uid, None)          # свежее открытие — снова все модели
+        await open_models(m, uid)
+        return
     if t == BTN_USAGE:
         await on_usage(m)
         return
     if t == BTN_REF:
         await on_ref(m)
         return
-    text, kb = {BTN_OPUS: opus_limit_view, BTN_PROV: upm_view, BTN_PERSONA: persona_view,
+    text, kb = {BTN_OPUS: opus_limit_view, BTN_PERSONA: persona_view,
                 BTN_MEM: mem_view}[t](uid)
     await m.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -6074,23 +6075,42 @@ async def check_models() -> set[str]:
     return await asyncio.shield(_check_task)
 
 
-def start_check(cq: CallbackQuery, uid: int, admin: bool) -> None:
+def start_check(target, uid: int, admin: bool) -> None:
+    """target — нажатая кнопка (CallbackQuery) или сообщение бота, которое надо обновить."""
+    async def edit(text: str, kb: InlineKeyboardMarkup) -> None:
+        if isinstance(target, Message):
+            await target.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await edit_panel(target, text, kb)
+
     async def run() -> None:
         try:
-            await edit_panel(cq, "⏳ <b>Проверяю модели…</b>\nЭто может занять до минуты.",
-                             InlineKeyboardMarkup(inline_keyboard=[]))
+            await edit("⏳ <b>Проверяю, какие модели сейчас работают…</b>\nЭто может занять до минуты.",
+                       InlineKeyboardMarkup(inline_keyboard=[]))
+        except Exception:
+            pass                                  # например, «сообщение не изменилось»
+        try:
             only_working[uid] = (time.time(), await check_models())
-            await edit_panel(cq, *(aip_view(uid) if admin else upm_view(uid)))
         except Exception as e:
+            only_working.pop(uid, None)           # проверить не вышло — показываем все
             print("Проверка моделей не удалась:", e)
-            await edit_panel(cq, *(aip_view(uid) if admin else upm_view(uid)))
+        try:
+            await edit(*(aip_view(uid) if admin else upm_view(uid)))
+        except Exception as e:
+            print("Не удалось показать список моделей:", e)
+
     job = asyncio.create_task(run())
     _check_jobs.add(job)
     job.add_done_callback(_check_jobs.discard)
 
 
+async def open_models(m: Message, uid: int) -> None:
+    msg = await m.answer("⏳ Проверяю, какие модели сейчас работают…")
+    start_check(msg, uid, False)
+
+
 def check_row(uid: int, prefix: str) -> list:
-    return [btn("👁 Показать все", f"{prefix}all") if uid in only_working
+    return [btn("👁 Показать все (включая нерабочие)", f"{prefix}all") if uid in only_working
             else btn("✅ Оставить рабочие", f"{prefix}chk")]
 
 
@@ -7668,8 +7688,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                              InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ В меню", "adm:menu")]]))
 
     elif act == "aip":
-        only_working.pop(cq.from_user.id, None)
-        await show(aip_view(cq.from_user.id))
+        start_check(cq, cq.from_user.id, True)
 
     elif act == "aips":
         cfg = AI_PROVIDERS.get(arg)
@@ -8287,9 +8306,7 @@ async def on_model_cmd(m: Message, command: CommandObject) -> None:
         await m.answer(f"✅ Теперь отвечает {cfg['label']} · {model}\nЕсли будет ошибка 404 — такой модели у сервиса нет, "
                        "выбери другую или /model reset.")
     else:
-        only_working.pop(uid, None)
-        text, kb = upm_view(uid)
-        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+        await open_models(m, uid)
 
 
 @dp.callback_query(F.data.startswith("pr:"))
@@ -8304,8 +8321,7 @@ async def on_premium_cb(cq: CallbackQuery) -> None:
         await edit_panel(cq, *premium_view(uid))
         await cq.answer()
     elif act == "model":
-        only_working.pop(uid, None)
-        await edit_panel(cq, *upm_view(uid))
+        start_check(cq, uid, False)
         await cq.answer()
     elif act == "trial":
         if PREMIUM_TRIAL_DAYS <= 0 or uid in prem()["trial_used"] or is_premium(uid):
