@@ -2717,7 +2717,7 @@ _archives: list[int] = []
 _last_archive = 0.0
 _backup_lock = asyncio.Lock()
 _STATE_KEYS = {"ai_usage", "ai_choice", "opus_usage", "premium", "known_users", "users_info", "restrictions",
-               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache", "key_pool", "request_log"}
+               "sub_admins", "ex_admins", "afk", "muted", "code_mode", "msg_cache", "key_pool", "request_log", "broadcasts"}
 
 
 def _backup_chat() -> int | None:
@@ -2785,7 +2785,8 @@ def _build_state() -> str:
              "restrictions": restrictions, "sub_admins": sub_admins, "ex_admins": sorted(ex_admins),
              "afk": afk, "muted": muted, "code_mode": sorted(code_mode), "msg_cache": cache,
              "key_pool": key_pool.export(),
-             "request_log": {k: list(v) for k, v in request_log.items()}}
+             "request_log": {k: list(v) for k, v in request_log.items()},
+             "broadcasts": bx_store}
     body = json.dumps(state, ensure_ascii=False)
     while len(body.encode("utf-8")) > BACKUP_MAX_BYTES and state["request_log"]:   # сначала режем старый журнал
         reqlog.drop_oldest(state["request_log"])
@@ -2937,6 +2938,14 @@ def _apply_state(data: dict, overwrite: bool = False) -> list[str]:
             msg_cache.popitem(last=False)
         if len(msg_cache) != n1:
             done.append(f"msg_cache({len(msg_cache)})")
+    if isinstance(data.get("broadcasts"), dict):                  # рассылки: добавляем те, которых ещё нет
+        saved = data["broadcasts"]
+        fresh = {k: v for k, v in (saved.get("items") or {}).items() if k not in bx_store["items"]}
+        if fresh:
+            bx_store["items"].update(fresh)
+            bx_store["seq"] = max(bx_store["seq"], int(saved.get("seq") or 0), *(int(k) for k in fresh))
+            _atomic_dump(BX_FILE, bx_store, ensure_ascii=False)
+            done.append("broadcasts")
     if isinstance(data.get("request_log"), dict) and reqlog.merge(request_log, data["request_log"]):
         _atomic_dump(REQLOG_FILE, request_log, ensure_ascii=False)
         done.append("request_log")
@@ -7108,6 +7117,493 @@ async def on_admin_denied(m: Message) -> None:
     return   # для не-админов команды как будто не существует
 
 
+# ---------- Рассылки: один раз или по расписанию, фото, голосование, закрепление, ответы ----------
+BX_FILE = "broadcasts.json"
+bx_store: dict = _load_json_file(BX_FILE, {})        # {"items": {id: рассылка}, "seq": последний номер}
+bx_store.setdefault("items", {})
+bx_store.setdefault("seq", 0)
+bx_draft: dict[int, dict] = {}                       # админ -> черновик новой рассылки
+bx_reply_wait: dict[int, tuple[int, float]] = {}     # человек -> (номер рассылки, когда нажал «Ответить»)
+bx_running: dict[int, dict] = {}                     # номер рассылки -> прогресс отправки
+bx_lock = asyncio.Lock()                             # рассылки идут по очереди — так не упрёмся в лимиты Telegram
+BX_EVERY = (1, 3, 6, 12, 24)
+BX_MAX_OPTS = 6
+BX_REPLY_TTL = 600                                   # сколько секунд ждём ответ после нажатия кнопки
+
+
+def bx_save() -> None:
+    try:
+        _atomic_dump(BX_FILE, bx_store, ensure_ascii=False)
+        schedule_usage_backup(slow=True)
+    except Exception as e:
+        print("Не удалось сохранить рассылки:", e)
+
+
+def bx_plain(text: str) -> str:
+    return html_unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
+
+def bx_markup(item: dict, chosen: int | None = None) -> InlineKeyboardMarkup | None:
+    rows = []
+    if item["kind"] == "vote":
+        for i, opt in enumerate(item["options"]):
+            rows.append([btn(("✅ " if chosen == i else "") + opt, f"bv:{item['id']}:{i}")])
+    if item.get("reply"):
+        rows.append([btn("💬 Ответить администратору", f"br:{item['id']}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def bx_send_one(uid: int, item: dict) -> Message:
+    kb = bx_markup(item)
+    for attempt in (1, 2):
+        try:
+            if item.get("photo"):
+                return await bot.send_photo(uid, item["photo"], caption=item["text"] or None,
+                                            parse_mode="HTML", reply_markup=kb)
+            return await bot.send_message(uid, item["text"], parse_mode="HTML", reply_markup=kb)
+        except TelegramRetryAfter as e:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(e.retry_after + 1)
+
+
+def bx_title(item: dict) -> str:
+    kind = "🗳" if item["kind"] == "vote" else ("📷" if item.get("photo") else "📝")
+    mode = f"🔁{item['every']}ч" if item["mode"] == "repeat" else "1×"
+    state = "✅" if item.get("done") else ("▶️" if item.get("active") else "⏸")
+    return f"{state} #{item['id']} {kind} {mode} · {bx_plain(item['text'])[:22] or 'без текста'}"
+
+
+def bx_results(item: dict) -> str:
+    votes = item.get("votes", {})
+    total = len(votes)
+    counts = [0] * len(item["options"])
+    for v in votes.values():
+        if 0 <= v < len(counts):
+            counts[v] += 1
+    lines = []
+    for opt, c in zip(item["options"], counts):
+        pct = round(c * 100 / total) if total else 0
+        lines.append(f"{html_escape(opt)}\n{'█' * round(pct / 10)}{'░' * (10 - round(pct / 10))} {c} ({pct}%)")
+    return f"🗳 <b>Голосов: {total}</b>" + (" · закрыто" if item.get("closed") else "") + "\n\n" + "\n\n".join(lines)
+
+
+async def bx_run(bid: int) -> None:
+    item = bx_store["items"].get(str(bid))
+    if not item or bid in bx_running:
+        return
+    job = bx_running[bid] = {"ok": 0, "fail": 0, "blocked": 0, "pinned": 0, "total": 0, "cancel": False}
+    try:
+        async with bx_lock:
+            ids = audience(item["aud"])
+            job["total"] = len(ids)
+            pins = item.setdefault("pins", {}) if item["mode"] == "repeat" else {}
+            for uid in ids:
+                if job["cancel"]:
+                    break
+                try:
+                    msg = await bx_send_one(uid, item)
+                    job["ok"] += 1
+                    if item.get("pin"):
+                        with contextlib.suppress(Exception):
+                            old = pins.get(str(uid))
+                            if old:
+                                await bot.unpin_chat_message(uid, message_id=old)
+                            await bot.pin_chat_message(uid, msg.message_id, disable_notification=True)
+                            pins[str(uid)] = msg.message_id
+                            job["pinned"] += 1
+                except TelegramForbiddenError:
+                    job["blocked"] += 1
+                except Exception:
+                    job["fail"] += 1
+                await asyncio.sleep(BC_DELAY)
+    finally:
+        bx_running.pop(bid, None)
+    now = time.time()
+    item["runs"] = item.get("runs", 0) + 1
+    item["sent_total"] = item.get("sent_total", 0) + job["ok"]
+    item["last"] = {"t": int(now), **{k: job[k] for k in ("ok", "fail", "blocked", "pinned", "total")}}
+    if item["mode"] == "once":
+        item["active"], item["done"] = False, True
+    else:
+        item["next"] = now + item["every"] * 3600
+    bx_save()
+    with contextlib.suppress(Exception):
+        stopped = " (остановлена)" if job["cancel"] else ""
+        text = (f"📢 Рассылка #{bid}{stopped}: отправка №{item['runs']} завершена\n"
+                f"✅ Доставлено: {job['ok']}\n🚫 Заблокировали бота: {job['blocked']}\n❌ Ошибок: {job['fail']}")
+        if item.get("pin"):
+            text += f"\n📌 Закреплено: {job['pinned']}"
+        if item["mode"] == "repeat" and item.get("active"):
+            text += f"\n⏰ Следующая отправка: {fmt_ts(item['next'])}"
+        await bot.send_message(item["by"], text)
+
+
+async def bx_scheduler() -> None:
+    """Раз в полминуты смотрит, не пора ли отправить повторяющуюся рассылку."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            now = time.time()
+            for key, item in list(bx_store["items"].items()):
+                if (item.get("active") and item["mode"] == "repeat"
+                        and item.get("next", 0) <= now and int(key) not in bx_running):
+                    asyncio.create_task(bx_run(int(key)))
+        except Exception as e:
+            print("Планировщик рассылок:", e)
+
+
+# ----- экраны -----
+def bx_menu_view() -> tuple[str, InlineKeyboardMarkup]:
+    items = bx_store["items"].values()
+    active = sum(1 for i in items if i.get("active"))
+    text = (f"📢 <b>Рассылки</b>\n\nВсего: <b>{len(bx_store['items'])}</b> · работают по расписанию: "
+            f"<b>{sum(1 for i in items if i.get('active') and i['mode'] == 'repeat')}</b>"
+            f"{' · идут сейчас: ' + str(len(bx_running)) if bx_running else ''}\n\n"
+            "Можно: текст или фото, один раз или каждые N часов, голосование, закрепление у людей "
+            "и кнопка «Ответить» — ответы придут админам.")
+    return text, InlineKeyboardMarkup(inline_keyboard=[
+        [btn("➕ Новая рассылка", "bx:new")],
+        [btn(f"📋 Мои рассылки ({len(bx_store['items'])})", "bx:list")],
+        [btn("⬅️ В меню", "adm:menu")]])
+
+
+def bx_draft_view(admin_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    d = bx_draft[admin_id]
+    plain = bx_plain(d.get("text", ""))
+    mode_txt = "один раз" if d["mode"] == "once" else "каждые " + str(d["every"]) + " ч"
+    text = (f"📢 <b>Новая рассылка</b>\n\n"
+            f"Тип: {'🗳 голосование' if d['kind'] == 'vote' else '📝 текст / фото'}\n"
+            f"Кому: {BC_AUD_NAMES[d['aud']]} ({len(audience(d['aud']))})\n"
+            f"Сообщение: {'📷 ' if d.get('photo') else ''}<i>{html_escape(plain[:200]) or 'без текста'}</i>\n")
+    if d["kind"] == "vote":
+        text += "Варианты: " + " · ".join(html_escape(o) for o in d["options"]) + "\n"
+    text += (f"📌 Закрепить у людей: <b>{'да' if d['pin'] else 'нет'}</b>\n"
+             f"💬 Кнопка «Ответить»: <b>{'да' if d['reply'] else 'нет'}</b>\n"
+             f"🔁 Режим: <b>{mode_txt}</b>")
+    if d["mode"] == "repeat":
+        text += " (первая отправка сразу)"
+    rows = [[btn(f"📌 Закрепление: {'✅' if d['pin'] else '❌'}", "bx:t:pin"),
+             btn(f"💬 Ответы: {'✅' if d['reply'] else '❌'}", "bx:t:reply")],
+            [btn("🔁 Один раз" if d["mode"] == "once" else f"🔁 Каждые {d['every']} ч", "bx:mode")]]
+    if d["mode"] == "repeat":
+        rows.append([btn("✏️ Своё число часов", "bx:every")])
+    rows.append([btn("👁 Тест мне", "bx:test"), btn("🚀 Запустить", "bx:go")])
+    rows.append([btn("❌ Отмена", "bx:x")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def bx_card_view(bid: int) -> tuple[str, InlineKeyboardMarkup]:
+    item = bx_store["items"].get(str(bid))
+    if not item:
+        return "Рассылка не найдена.", InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ К списку", "bx:list")]])
+    last = item.get("last")
+    text = (f"📢 <b>Рассылка #{bid}</b> — {'🗳 голосование' if item['kind'] == 'vote' else '📝 текст / фото'}\n"
+            f"Кому: {BC_AUD_NAMES[item['aud']]}\n"
+            f"Режим: {'один раз' if item['mode'] == 'once' else 'каждые ' + str(item['every']) + ' ч'}"
+            f" · {'📌 закрепляется' if item.get('pin') else 'без закрепления'}"
+            f"{' · 💬 с ответом' if item.get('reply') else ''}\n"
+            f"Статус: <b>{'идёт отправка' if bid in bx_running else 'завершена' if item.get('done') else 'работает' if item.get('active') else 'на паузе'}</b>\n"
+            f"Отправок: {item.get('runs', 0)} · доставлено всего: {item.get('sent_total', 0)}\n")
+    if bid in bx_running:
+        j = bx_running[bid]
+        text += f"⏳ Сейчас: {j['ok'] + j['fail'] + j['blocked']} из {j['total']}\n"
+    if last:
+        text += (f"Последняя: {fmt_ts(last['t'])} · ✅ {last['ok']} · 🚫 {last['blocked']} · ❌ {last['fail']}\n")
+    if item["mode"] == "repeat" and item.get("active"):
+        text += f"⏰ Следующая: {fmt_ts(item['next'])}\n"
+    if item.get("reply"):
+        text += f"💬 Ответов получено: {item.get('replies', 0)}\n"
+    text += f"\n<i>{html_escape(bx_plain(item['text'])[:300]) or 'без текста'}</i>"
+    if item["kind"] == "vote":
+        text += "\n\n" + bx_results(item)
+    rows = []
+    if bid in bx_running:
+        rows.append([btn("⏹ Остановить отправку", f"bx:stop:{bid}")])
+    else:
+        rows.append([btn("📨 Отправить сейчас", f"bx:now:{bid}")])
+    if item["mode"] == "repeat" and not item.get("done"):
+        rows.append([btn("⏸ Пауза" if item.get("active") else "▶️ Возобновить", f"bx:pause:{bid}")])
+    if item["kind"] == "vote" and not item.get("closed"):
+        rows.append([btn("🔒 Закрыть голосование", f"bx:close:{bid}")])
+    rows.append([btn("🔄 Обновить", f"bx:i:{bid}"), btn("🗑 Удалить", f"bx:del:{bid}")])
+    rows.append([btn("⬅️ К списку", "bx:list")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ----- кнопки админа -----
+@dp.callback_query(F.data.startswith("bx:"))
+async def on_bx_cb(cq: CallbackQuery) -> None:
+    admin_id = cq.from_user.id
+    if not (is_panel_admin(admin_id) and has_perm(admin_id, "bc")) or cq.message is None:
+        await cq.answer("Нет доступа", show_alert=True)
+        return
+    parts = cq.data.split(":")
+    act = parts[1]
+    arg = parts[2] if len(parts) > 2 else ""
+    notice: str | None = None
+
+    async def show(view) -> None:
+        await edit_panel(cq, *view)
+
+    if act == "new":
+        await show(("📢 <b>Какая рассылка?</b>", InlineKeyboardMarkup(inline_keyboard=[
+            [btn("📝 Текст или фото", "bx:k:text")], [btn("🗳 Голосование", "bx:k:vote")],
+            [btn("⬅️ Назад", "adm:bc")]])))
+
+    elif act == "k" and arg in ("text", "vote"):
+        bx_draft[admin_id] = {"kind": arg, "pin": False, "reply": False, "mode": "once", "every": 6,
+                              "options": [], "text": "", "photo": None}
+        rows = [[btn(f"{name} ({len(audience(a))})", f"bx:a:{a}")] for a, name in BC_AUD_NAMES.items()]
+        rows.append([btn("⬅️ Назад", "bx:new")])
+        await show(("📢 <b>Кому отправить?</b>", InlineKeyboardMarkup(inline_keyboard=rows)))
+
+    elif act == "a" and admin_id in bx_draft and arg in BC_AUD_NAMES:
+        bx_draft[admin_id]["aud"] = arg
+        admin_wait[admin_id] = ("bcx", "content")
+        what = "вопрос голосования" if bx_draft[admin_id]["kind"] == "vote" else "сообщение"
+        await show((f"📢 Пришли {what}: текст или фото с подписью.\nОформление (жирный, ссылки) сохранится.",
+                    cancel_kb()))
+
+    elif act in ("t", "mode", "every", "test", "go") and admin_id not in bx_draft:
+        await show(bx_menu_view())
+        notice = "Черновик потерялся — начни заново"
+
+    elif act == "t" and arg in ("pin", "reply"):
+        bx_draft[admin_id][arg] = not bx_draft[admin_id][arg]
+        await show(bx_draft_view(admin_id))
+
+    elif act == "mode":
+        d = bx_draft[admin_id]
+        if d["mode"] == "once":
+            d["mode"], d["every"] = "repeat", BX_EVERY[0]
+        elif d["every"] in BX_EVERY and BX_EVERY.index(d["every"]) < len(BX_EVERY) - 1:
+            d["every"] = BX_EVERY[BX_EVERY.index(d["every"]) + 1]
+        else:
+            d["mode"] = "once"
+        await show(bx_draft_view(admin_id))
+
+    elif act == "every":
+        admin_wait[admin_id] = ("bcx", "every")
+        await show(("🔁 Через сколько часов повторять? Напиши число от 1 до 168.", cancel_kb()))
+
+    elif act == "test":
+        d = bx_draft[admin_id]
+        try:
+            await bx_send_one(admin_id, dict(d, id="t"))
+            notice = "Тест отправлен тебе"
+        except Exception as e:
+            notice = f"Не вышло: {e}"[:190]
+
+    elif act == "go":
+        d = bx_draft[admin_id]
+        if not d.get("text") and not d.get("photo"):
+            notice = "Нет сообщения"
+        elif not audience(d["aud"]):
+            notice = "В этой группе нет получателей"
+        else:
+            bx_store["seq"] += 1
+            bid = bx_store["seq"]
+            item = dict(d, id=bid, by=admin_id, created=int(time.time()), active=True, done=False,
+                        runs=0, sent_total=0, replies=0, votes={}, next=time.time())
+            bx_store["items"][str(bid)] = item
+            bx_draft.pop(admin_id, None)
+            bx_save()
+            asyncio.create_task(bx_run(bid))
+            await show((f"🚀 Рассылка #{bid} запущена. Пришлю отчёт, когда закончу.",
+                        InlineKeyboardMarkup(inline_keyboard=[[btn("📋 Открыть рассылку", f"bx:i:{bid}")],
+                                                              [btn("⬅️ К рассылкам", "adm:bc")]])))
+
+    elif act == "x":
+        bx_draft.pop(admin_id, None)
+        admin_wait.pop(admin_id, None)
+        await show(bx_menu_view())
+
+    elif act == "list":
+        items = sorted(bx_store["items"].values(), key=lambda i: -i["id"])[:15]
+        rows = [[btn(bx_title(i)[:60], f"bx:i:{i['id']}")] for i in items]
+        rows.append([btn("⬅️ Назад", "adm:bc")])
+        await show(("📋 <b>Мои рассылки</b>" + ("" if items else "\n\nПока пусто."),
+                    InlineKeyboardMarkup(inline_keyboard=rows)))
+
+    elif act == "i" and arg.isdigit():
+        await show(bx_card_view(int(arg)))
+
+    elif act in ("now", "stop", "pause", "close", "del", "delok") and arg.isdigit():
+        bid = int(arg)
+        item = bx_store["items"].get(arg)
+        if not item:
+            notice = "Рассылка не найдена"
+            await show(bx_menu_view())
+        else:
+            if act == "now":
+                if bid in bx_running:
+                    notice = "Уже идёт"
+                else:
+                    item["done"] = False
+                    asyncio.create_task(bx_run(bid))
+                    notice = "Отправка началась"
+            elif act == "stop":
+                if bid in bx_running:
+                    bx_running[bid]["cancel"] = True
+                    notice = "Останавливаю…"
+            elif act == "pause":
+                item["active"] = not item.get("active")
+                if item["active"]:
+                    item["next"] = time.time() + item["every"] * 3600
+                bx_save()
+            elif act == "close":
+                item["closed"] = True
+                bx_save()
+                notice = "Голосование закрыто"
+            elif act == "del":
+                await show((f"🗑 Удалить рассылку #{bid}? Повторы прекратятся, результаты пропадут.",
+                            InlineKeyboardMarkup(inline_keyboard=[[btn("🗑 Да, удалить", f"bx:delok:{bid}")],
+                                                                  [btn("⬅️ Нет", f"bx:i:{bid}")]])))
+                await cq.answer()
+                return
+            elif act == "delok":
+                if bid in bx_running:
+                    bx_running[bid]["cancel"] = True
+                bx_store["items"].pop(arg, None)
+                bx_save()
+                await cq.answer("Удалено")
+                await show(bx_menu_view())
+                return
+            await show(bx_card_view(bid))
+    await cq.answer(notice)
+
+
+# ----- сообщения админа при создании -----
+async def _bx_composing(m: Message) -> bool:
+    return (bool(m.from_user) and admin_wait.get(m.from_user.id, ("",))[0] == "bcx"
+            and not (m.text or "").startswith("/"))
+
+
+@dp.message(F.chat.type == "private", _is_panel_admin, _bx_composing)
+async def on_bx_input(m: Message) -> None:
+    admin_id = m.from_user.id
+    step = admin_wait[admin_id][1]
+    d = bx_draft.get(admin_id)
+    if not d or not has_perm(admin_id, "bc"):
+        admin_wait.pop(admin_id, None)
+        await m.answer("Черновик потерялся — начни заново: «📢 Рассылки»")
+        return
+    if step == "content":
+        plain = m.caption if m.photo else m.text
+        if not m.photo and not m.text:
+            await m.answer("Пришли текст или фото (можно с подписью).")
+            return
+        if len(plain or "") > (1024 if m.photo else 4000):
+            await m.answer(f"Слишком длинно: максимум {1024 if m.photo else 4000} символов "
+                           f"({'у подписи к фото' if m.photo else 'в тексте'}). Сократи и пришли снова.")
+            return
+        d["text"] = m.html_text or ""
+        d["photo"] = m.photo[-1].file_id if m.photo else None
+        if d["kind"] == "vote":
+            admin_wait[admin_id] = ("bcx", "opts")
+            await m.answer(f"🗳 Пришли варианты ответа, каждый с новой строки (от 2 до {BX_MAX_OPTS}).",
+                           reply_markup=cancel_kb())
+            return
+    elif step == "opts":
+        opts = [x.strip() for x in (m.text or "").splitlines() if x.strip()]
+        if not 2 <= len(opts) <= BX_MAX_OPTS or any(len(o) > 40 for o in opts):
+            await m.answer(f"Нужно от 2 до {BX_MAX_OPTS} вариантов, каждый до 40 символов. Пришли ещё раз.")
+            return
+        d["options"] = opts
+    elif step == "every":
+        if not (m.text or "").strip().isdigit() or not 1 <= int(m.text.strip()) <= 168:
+            await m.answer("Нужно целое число часов от 1 до 168.")
+            return
+        d["every"] = int(m.text.strip())
+    admin_wait.pop(admin_id, None)
+    text, kb = bx_draft_view(admin_id)
+    await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+# ----- голосование и ответы у получателей -----
+@dp.callback_query(F.data.startswith("bv:"))
+async def on_bx_vote(cq: CallbackQuery) -> None:
+    _, bid, idx = cq.data.split(":")
+    item = bx_store["items"].get(bid)
+    if bid == "t":
+        await cq.answer("Это тест — голос не сохраняется")
+        return
+    if not item or not idx.isdigit() or int(idx) >= len(item.get("options", [])):
+        await cq.answer("Голосование недоступно", show_alert=True)
+        return
+    if item.get("closed"):
+        await cq.answer("Голосование закрыто", show_alert=True)
+        return
+    uid, choice = str(cq.from_user.id), int(idx)
+    votes = item.setdefault("votes", {})
+    prev = votes.get(uid)
+    if prev == choice:
+        await cq.answer("Ты уже выбрал этот вариант")
+        return
+    votes[uid] = choice
+    bx_save()
+    await cq.answer("✅ Голос принят" if prev is None else "✅ Голос изменён")
+    with contextlib.suppress(Exception):
+        await cq.message.edit_reply_markup(reply_markup=bx_markup(item, chosen=choice))
+
+
+@dp.callback_query(F.data.startswith("br:"))
+async def on_bx_reply_btn(cq: CallbackQuery) -> None:
+    bid = cq.data.split(":", 1)[1]
+    uid = cq.from_user.id
+    if bid == "x":
+        bx_reply_wait.pop(uid, None)
+        await cq.answer("Отменено")
+        with contextlib.suppress(Exception):
+            await cq.message.delete()
+        return
+    if bid == "t":
+        await cq.answer("Это тест — ответ никуда не уйдёт")
+        return
+    if bid not in bx_store["items"]:
+        await cq.answer("Эта рассылка уже недоступна", show_alert=True)
+        return
+    bx_reply_wait[uid] = (int(bid), time.time())
+    await cq.answer()
+    await bot.send_message(uid, "✍️ Напиши ответ одним сообщением (можно текст, фото или голосовое). "
+                                "Я передам его администратору.",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn("❌ Отмена", "br:x")]]))
+
+
+async def _bx_replying(m: Message) -> bool:
+    w = bx_reply_wait.get(m.from_user.id) if m.from_user else None
+    if w and time.time() - w[1] > BX_REPLY_TTL:
+        bx_reply_wait.pop(m.from_user.id, None)
+        return False
+    return bool(w) and not (m.text or "").startswith("/")
+
+
+@dp.message(F.chat.type == "private", _bx_replying)
+async def on_bx_reply(m: Message) -> None:
+    uid = m.from_user.id
+    bid, _ = bx_reply_wait.pop(uid)
+    item = bx_store["items"].get(str(bid))
+    if not item:
+        await m.answer("Эта рассылка уже недоступна.")
+        return
+    await ensure_info([uid])
+    head = (f"💬 <b>Ответ на рассылку #{bid}</b>\nОт: {html_escape(user_name(uid))} · <code>{uid}</code>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[btn("✉️ Ответить", f"adm:msg:{uid}"),
+                                                btn("👤 Карточка", f"adm:u:{uid}")]])
+    sent = 0
+    for admin in ADMIN_IDS | {item["by"]}:
+        try:
+            await bot.send_message(admin, head, reply_markup=kb, parse_mode="HTML")
+            await bot.copy_message(admin, m.chat.id, m.message_id)
+            sent += 1
+        except Exception:
+            pass
+    item["replies"] = item.get("replies", 0) + 1
+    bx_save()
+    await m.answer("✅ Ответ передан администратору." if sent else "⚠️ Сейчас не получилось передать ответ.")
+
+
 async def _admin_waiting(m: Message) -> bool:
     return (bool(m.from_user) and m.from_user.id in admin_wait
             and not (m.text or "").startswith("/"))
@@ -7663,13 +8159,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         notice = f"Сброшено ИИ-диалогов: {n}"
 
     elif act == "bc":
-        await edit_panel(
-            cq, "📢 <b>Рассылка</b>\nКому отправить сообщение?",
-            InlineKeyboardMarkup(inline_keyboard=[
-                [btn(f"👥 Всем ({len(audience('a'))})", "adm:bca:a")],
-                [btn(f"🔌 Подключившим ({len(audience('c'))})", "adm:bca:c")],
-                [btn(f"💬 Писавшим боту ({len(audience('h'))})", "adm:bca:h")],
-                [btn("⬅️ В меню", "adm:menu")]]))
+        await show(bx_menu_view())
 
     elif act == "bca":
         if arg not in AUDIENCES:
@@ -9382,6 +9872,7 @@ async def on_startup(bot: Bot) -> None:
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
+    asyncio.create_task(bx_scheduler())
 
 
 async def health(request: web.Request) -> web.Response:
@@ -9410,6 +9901,7 @@ async def run_polling() -> None:
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
+    asyncio.create_task(bx_scheduler())
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
