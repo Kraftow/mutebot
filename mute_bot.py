@@ -490,6 +490,32 @@ def _load_json_file(path: str, default):
         return default
 
 
+# ---------- Отложенная запись файлов ----------
+_dump_pending: dict[str, tuple] = {}     # путь -> (таймер, данные)
+
+
+def _dump_soon(path: str, data, delay: float = 3.0) -> None:
+    """Пишет файл не чаще раза в несколько секунд: частые события не тормозят бота."""
+    def flush() -> None:
+        _dump_pending.pop(path, None)
+        with contextlib.suppress(Exception):
+            _atomic_dump(path, data, ensure_ascii=False)
+    if path in _dump_pending:
+        return
+    try:
+        _dump_pending[path] = (asyncio.get_running_loop().call_later(delay, flush), data)
+    except RuntimeError:                  # цикла событий ещё нет — пишем сразу
+        flush()
+
+
+async def flush_pending_dumps(*_, **__) -> None:
+    for path, (timer, data) in list(_dump_pending.items()):
+        timer.cancel()
+        _dump_pending.pop(path, None)
+        with contextlib.suppress(Exception):
+            _atomic_dump(path, data, ensure_ascii=False)
+
+
 # ---------- Журнал запросов к ИИ ----------
 REQLOG_FILE = "request_log.json"
 request_log: dict = _load_json_file(REQLOG_FILE, {})
@@ -498,7 +524,7 @@ request_log: dict = _load_json_file(REQLOG_FILE, {})
 def log_request(uid: int, src: str, text: str) -> None:
     try:
         reqlog.add(request_log, uid, src, text)
-        _atomic_dump(REQLOG_FILE, request_log, ensure_ascii=False)
+        _dump_soon(REQLOG_FILE, request_log)
         schedule_usage_backup(slow=True)
     except Exception as e:           # журнал не должен ломать ответы бота
         print("Не удалось записать запрос в журнал:", e)
@@ -2297,7 +2323,11 @@ async def on_business_deleted(event: BusinessMessagesDeleted) -> None:
     if not SAVE_DELETED:
         return
     conn_id = event.business_connection_id
-    owner_id = await get_owner_id(conn_id)
+    try:
+        owner_id = await get_owner_id(conn_id)
+    except Exception as e:
+        print("Удалённые сообщения: не удалось узнать владельца подключения:", e)
+        return
     for msg_id in event.message_ids:
         saved = msg_cache.pop((conn_id, event.chat.id, msg_id), None)
         if not saved or (conn_id, msg_id) in bot_touched:   # удалил сам бот
@@ -2708,6 +2738,7 @@ _usage_backup_msg: int | None = None
 _usage_backup_task: asyncio.Task | None = None
 _backup_due = 0.0                    # когда пора писать копию (время, не задержка)
 _backup_target: int | None = None    # чат, где нашлась копия при старте
+_startup_ready = asyncio.Event()      # восстановление состояния закончено — можно обрабатывать обновления
 _restore_done = False                # копия прочитана (или её точно нет) — можно писать новую
 _restore_retry_task: asyncio.Task | None = None
 _last_hash = ""
@@ -3062,7 +3093,28 @@ async def flush_backup_on_shutdown(*_, **__) -> None:
         print("Копия при остановке:", await asyncio.wait_for(backup_usage(), 15))
 
 
+dp.shutdown.register(flush_pending_dumps)
 dp.shutdown.register(flush_backup_on_shutdown)
+
+
+@dp.message(Command("webhook"), F.chat.type == "private")
+async def on_webhook_cmd(m: Message) -> None:
+    """Показывает, как Telegram доставляет обновления боту (для поиска причин задержек)."""
+    if not m.from_user or not is_main(m.from_user.id):
+        return
+    info = await bot.get_webhook_info()
+    def when(d):
+        return d.astimezone(ADMIN_TZ).strftime("%d.%m %H:%M:%S") if d else "—"
+    up = max(0, int(time.time() - START_TIME))
+    await m.answer(
+        "📡 <b>Доставка обновлений</b>\n"
+        f"Режим: {'webhook' if info.url else 'polling'}\n"
+        f"Ожидают доставки: <b>{info.pending_update_count}</b>\n"
+        f"Последняя ошибка: {when(info.last_error_date)}\n"
+        f"Текст ошибки: {html_escape(info.last_error_message or '—')}\n"
+        f"Работает без перезапуска: {up // 3600} ч {up % 3600 // 60} мин\n\n"
+        "Если «ожидают» больше нуля или в ошибке timeout/502, Telegram не может достучаться до бота "
+        "(хостинг «спит» или перезапускается).", parse_mode="HTML")
 
 
 @dp.message(Command("backup"), F.chat.type == "private")
@@ -3865,6 +3917,15 @@ async def connection_record_middleware(handler, event: BusinessConnection, data:
     return await handler(event, data)
 
 
+async def wait_startup_middleware(handler, event, data: dict):
+    """Пока не прочитана копия состояния, обновления ждут (но не дольше минуты)."""
+    if not _startup_ready.is_set():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(_startup_ready.wait(), 60)
+    return await handler(event, data)
+
+
+dp.update.outer_middleware(wait_startup_middleware)
 dp.business_message.outer_middleware(business_restrict_middleware)
 dp.edited_business_message.outer_middleware(business_restrict_middleware)
 dp.message.outer_middleware(chat_restrict_middleware)
@@ -7133,7 +7194,7 @@ BX_REPLY_TTL = 600                                   # сколько секун
 
 def bx_save() -> None:
     try:
-        _atomic_dump(BX_FILE, bx_store, ensure_ascii=False)
+        _dump_soon(BX_FILE, bx_store)
         schedule_usage_backup(slow=True)
     except Exception as e:
         print("Не удалось сохранить рассылки:", e)
@@ -9862,17 +9923,28 @@ WEBHOOK_PATH = "/webhook"
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (TOKEN or "x:secret").split(":")[-1]
 
 
+_bg_tasks: list = []     # ссылки на фоновые задачи, чтобы их не удалил сборщик мусора
+
+
+async def _startup_tasks() -> None:
+    """Читаем копию состояния и запускаем фоновые задачи. Сервер к этому моменту уже принимает запросы."""
+    try:
+        await restore_usage()
+    finally:
+        _startup_ready.set()
+    asyncio.create_task(_cc_restore_owners())
+    asyncio.create_task(premium_watcher())
+    asyncio.create_task(promo_scheduler())
+    asyncio.create_task(bx_scheduler())
+
+
 async def on_startup(bot: Bot) -> None:
     await bot.set_webhook(
         f"{WEBHOOK_BASE.rstrip('/')}{WEBHOOK_PATH}",
         secret_token=WEBHOOK_SECRET,
         allowed_updates=dp.resolve_used_update_types(),
     )
-    await restore_usage()
-    asyncio.create_task(_cc_restore_owners())
-    asyncio.create_task(premium_watcher())
-    asyncio.create_task(promo_scheduler())
-    asyncio.create_task(bx_scheduler())
+    _bg_tasks.append(asyncio.create_task(_startup_tasks()))      # не задерживаем запуск сервера
 
 
 async def health(request: web.Request) -> web.Response:
@@ -9897,7 +9969,10 @@ def run_webhook() -> None:
 async def run_polling() -> None:
     _ny_setup()                                                     # NY
     await bot.delete_webhook()
-    await restore_usage()
+    try:
+        await restore_usage()
+    finally:
+        _startup_ready.set()
     asyncio.create_task(_cc_restore_owners())
     asyncio.create_task(premium_watcher())
     asyncio.create_task(promo_scheduler())
