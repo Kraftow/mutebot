@@ -7200,6 +7200,19 @@ def bx_save() -> None:
         print("Не удалось сохранить рассылки:", e)
 
 
+def bx_ids(aud: str) -> list[int]:
+    """Кому отправлять: группа (все, Premium…) или один человек (u123456)."""
+    if aud.startswith("u") and aud[1:].isdigit():
+        return [int(aud[1:])]
+    return audience(aud)
+
+
+def bx_aud_name(aud: str) -> str:
+    if aud.startswith("u") and aud[1:].isdigit():
+        return f"👤 {user_name(int(aud[1:]))} ({aud[1:]})"
+    return BC_AUD_NAMES.get(aud, aud)
+
+
 def bx_plain(text: str) -> str:
     return html_unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
@@ -7256,7 +7269,7 @@ async def bx_run(bid: int) -> None:
     job = bx_running[bid] = {"ok": 0, "fail": 0, "blocked": 0, "pinned": 0, "total": 0, "cancel": False}
     try:
         async with bx_lock:
-            ids = audience(item["aud"])
+            ids = bx_ids(item["aud"])
             job["total"] = len(ids)
             pins = item.setdefault("pins", {}) if item["mode"] == "repeat" else {}
             for uid in ids:
@@ -7335,7 +7348,7 @@ def bx_draft_view(admin_id: int) -> tuple[str, InlineKeyboardMarkup]:
     mode_txt = "один раз" if d["mode"] == "once" else "каждые " + str(d["every"]) + " ч"
     text = (f"📢 <b>Новая рассылка</b>\n\n"
             f"Тип: {'🗳 голосование' if d['kind'] == 'vote' else '📝 текст / фото'}\n"
-            f"Кому: {BC_AUD_NAMES[d['aud']]} ({len(audience(d['aud']))})\n"
+            f"Кому: {bx_aud_name(d['aud'])}{'' if d['aud'].startswith('u') else ' (' + str(len(bx_ids(d['aud']))) + ')'}\n"
             f"Сообщение: {'📷 ' if d.get('photo') else ''}<i>{html_escape(plain[:200]) or 'без текста'}</i>\n")
     if d["kind"] == "vote":
         text += "Варианты: " + " · ".join(html_escape(o) for o in d["options"]) + "\n"
@@ -7360,7 +7373,7 @@ def bx_card_view(bid: int) -> tuple[str, InlineKeyboardMarkup]:
         return "Рассылка не найдена.", InlineKeyboardMarkup(inline_keyboard=[[btn("⬅️ К списку", "bx:list")]])
     last = item.get("last")
     text = (f"📢 <b>Рассылка #{bid}</b> — {'🗳 голосование' if item['kind'] == 'vote' else '📝 текст / фото'}\n"
-            f"Кому: {BC_AUD_NAMES[item['aud']]}\n"
+            f"Кому: {bx_aud_name(item['aud'])}\n"
             f"Режим: {'один раз' if item['mode'] == 'once' else 'каждые ' + str(item['every']) + ' ч'}"
             f" · {'📌 закрепляется' if item.get('pin') else 'без закрепления'}"
             f"{' · 💬 с ответом' if item.get('reply') else ''}\n"
@@ -7426,6 +7439,25 @@ async def on_bx_cb(cq: CallbackQuery) -> None:
         await show((f"📢 Пришли {what}: текст или фото с подписью.\nОформление (жирный, ссылки) сохранится.",
                     cancel_kb()))
 
+    elif act == "u" and arg.isdigit():                  # написать одному человеку
+        await show((f"✉️ <b>Сообщение пользователю</b> <code>{arg}</code>\nЧто отправить?", InlineKeyboardMarkup(
+            inline_keyboard=[[btn("⚡ Быстрое сообщение", f"bx:q:{arg}")],
+                             [btn("📝 Текст или фото (с настройками)", f"bx:ku:text:{arg}")],
+                             [btn("🗳 Голосование", f"bx:ku:vote:{arg}")],
+                             [btn("⬅️ К карточке", f"adm:u:{arg}")]])))
+
+    elif act == "q" and arg.isdigit():                  # как раньше: просто текст от администратора
+        admin_wait[admin_id] = ("msg", int(arg))
+        await show((f"✉️ Напиши текст — бот отправит его пользователю <code>{arg}</code>.", cancel_kb()))
+
+    elif act == "ku" and arg in ("text", "vote") and len(parts) > 3 and parts[3].isdigit():
+        bx_draft[admin_id] = {"kind": arg, "pin": False, "reply": False, "mode": "once", "every": 6,
+                              "options": [], "text": "", "photo": None, "aud": "u" + parts[3]}
+        admin_wait[admin_id] = ("bcx", "content")
+        what = "вопрос голосования" if arg == "vote" else "сообщение"
+        await show((f"📢 Пришли {what}: текст или фото с подписью.\nОформление (жирный, ссылки) сохранится.",
+                    cancel_kb()))
+
     elif act in ("t", "mode", "every", "test", "go") and admin_id not in bx_draft:
         await show(bx_menu_view())
         notice = "Черновик потерялся — начни заново"
@@ -7460,7 +7492,7 @@ async def on_bx_cb(cq: CallbackQuery) -> None:
         d = bx_draft[admin_id]
         if not d.get("text") and not d.get("photo"):
             notice = "Нет сообщения"
-        elif not audience(d["aud"]):
+        elif not bx_ids(d["aud"]):
             notice = "В этой группе нет получателей"
         else:
             bx_store["seq"] += 1
@@ -8071,9 +8103,12 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         notice = "Отменено"
 
     elif act == "msg":
-        admin_wait[admin_id] = ("msg", int(arg))
-        await edit_panel(cq, f"✉️ Напиши текст — бот отправит его пользователю <code>{arg}</code>.",
-                         cancel_kb())
+        await edit_panel(cq, f"✉️ <b>Сообщение пользователю</b> <code>{arg}</code>\nЧто отправить?",
+                         InlineKeyboardMarkup(inline_keyboard=[
+                             [btn("⚡ Быстрое сообщение", f"bx:q:{arg}")],
+                             [btn("📝 Текст или фото (с настройками)", f"bx:ku:text:{arg}")],
+                             [btn("🗳 Голосование", f"bx:ku:vote:{arg}")],
+                             [btn("⬅️ К карточке", f"adm:u:{arg}")]]))
 
     elif act == "find":
         admin_wait[admin_id] = ("find",)
