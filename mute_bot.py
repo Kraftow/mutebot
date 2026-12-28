@@ -206,6 +206,9 @@ TTS_VOICE_RU = os.getenv("TTS_VOICE_RU", "ru-RU-SvetlanaNeural")
 TTS_VOICE_UK = os.getenv("TTS_VOICE_UK", "uk-UA-PolinaNeural")
 TTS_VOICE_EN = os.getenv("TTS_VOICE_EN", "en-US-AriaNeural")
 TTS_MAX_CHARS = 1000
+# Красивый голос Gemini (нужен GEMINI_API_KEY). Если не вышло — говорит Edge TTS.
+GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Sulafat")   # тёплый женский; мужской: Charon, Puck
 
 AI_API_URL = os.getenv("AI_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 AI_API_KEY = os.getenv("AI_API_KEY")
@@ -1990,7 +1993,48 @@ def tts_voice(text: str) -> str:
     return TTS_VOICE_EN
 
 
+async def wav_to_ogg(wav: bytes) -> bytes:
+    """Telegram не принимает WAV как голосовое — перегоняем в OGG/Opus."""
+    import imageio_ffmpeg                # pip install imageio-ffmpeg
+    proc = await asyncio.create_subprocess_exec(
+        imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-i", "pipe:0",
+        "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    out, err = await proc.communicate(wav)
+    if proc.returncode or not out:
+        raise RuntimeError(f"ffmpeg: {err.decode(errors='ignore')[:200]}")
+    return out
+
+
+async def tts_gemini(text: str) -> bytes:
+    key = AI_PROVIDERS["gemini"]["key"]
+    if not key:
+        raise RuntimeError("не задан GEMINI_API_KEY")
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{GEMINI_TTS_MODEL}:generateContent")
+    body = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {
+                "prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}},
+        },
+    }
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as http:
+        async with http.post(url, json=body, headers={"x-goog-api-key": key}) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status != 200:
+                raise RuntimeError(f"Gemini TTS {resp.status}: {str(data)[:200]}")
+    part = data["candidates"][0]["content"]["parts"][0]
+    return await wav_to_ogg(base64.b64decode(part["inlineData"]["data"]))
+
+
 async def tts_synth(text: str) -> bytes:
+    try:
+        return await tts_gemini(text)
+    except Exception as e:
+        print("Gemini TTS не сработал, говорит Edge:", type(e).__name__, e)
     import edge_tts                      # pip install edge-tts
     buf = bytearray()
     async for chunk in edge_tts.Communicate(text, tts_voice(text)).stream():
@@ -2016,7 +2060,7 @@ async def tts_cmd(m: Message) -> None:
         if not audio:
             raise RuntimeError("пустой звук")
         await delete_msg(conn_id, msg_id, chat_id)
-        await bot.send_voice(chat_id, BufferedInputFile(audio, "voice.mp3"),
+        await bot.send_voice(chat_id, BufferedInputFile(audio, "voice.ogg" if audio[:4] == b"OggS" else "voice.mp3"),
                              business_connection_id=conn_id)
     except ImportError:
         mid = await set_text(conn_id, chat_id, msg_id, "⚠️ Не установлен edge-tts (pip install edge-tts)")

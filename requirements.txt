@@ -2,3 +2,4 @@ aiogram>=3.20
 Pillow
 edge-tts
 huggingface_hub
+imageio-ffmpeg
