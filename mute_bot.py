@@ -5688,6 +5688,138 @@ def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("❌ Отмена", "adm:cancel")]])
 
 
+# ---------- 🆕 Обновления: пост про ИИ-собеседника ----------
+VP_TEXT = ("🎙✨ <b>НОВОЕ: ИИ-СОБЕСЕДНИК</b>\n\n"
+           "Теперь с ИИ можно просто поговорить голосом, как по телефону.\n\n"
+           "🗣 Отвечает вслух на твоём языке\n"
+           "✋ Можно перебивать, он не обидится\n"
+           "💡 Обсуди идею, потренируй язык или просто поболтай\n\n"
+           "👇 Жми кнопку, потом <b>«Поговорить с ИИ»</b>")
+_vp = {"gif": None, "fid": None, "running": False}
+
+
+def upd_split(items: list) -> tuple[list, list]:
+    """Пункты новогоднего модуля: (остаются в меню, переезжают в «Обновления»)."""
+    moved = [x for x in items if "бновл" in x[1].lower()]
+    return [x for x in items if x not in moved], moved
+
+
+def upd_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    rows = []
+    for perm, _, data in upd_split(newyear.menu_items() if newyear else [])[1]:
+        if perm is None or has_perm(uid, perm):
+            rows.append([btn("🎄 Новогоднее", data)])
+    if is_main(uid):
+        rows.append([btn("🎙 ИИ-собеседник", "adm:vp")])
+    rows.append([btn("⬅️ В меню", "adm:menu")])
+    return "🆕 <b>Обновления</b>\n\nВыбери, про что пост:", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def make_voice_anim() -> bytes:
+    """GIF 640×360: слева заголовок, справа телефон с подсвеченной кнопкой «Поговорить с ИИ»."""
+    import io
+    import math
+    from PIL import Image
+    frames, N = [], 24
+    for i in range(N):
+        a = 2 * math.pi * i / N
+        k = (math.sin(a) + 1) / 2
+        cv = _Cv(640, 360, (14, 22, 58), (58, 30, 112))
+        cv.text((32, 92), "ИИ-собеседник", 36, WHITE, True, "lm")
+        cv.text((32, 138), "Говори голосом, он ответит", 19, (205, 214, 255), False, "lm")
+        cv.rr((32, 176, 222, 214), 19, (255, 196, 40))
+        cv.text((127, 195), "Уже в приложении", 15, INK, True, "mm")
+        for j in range(22):                                  # звуковая волна
+            h = 6 + 22 * abs(math.sin(a + j * 0.55))
+            cv.rr((34 + j * 14, 282 - h, 42 + j * 14, 282 + h), 4, (130, 190, 255))
+        cv.rr((382, 18, 608, 390), 34, (9, 12, 28), (120, 130, 190), 2)
+        cv.text((495, 50), "Claude Code", 15, WHITE, True, "mm")
+        for r in (30 + 16 * k, 30 + 8 * k):                   # «дышащий» шар
+            cv.circle((495, 122), r, (122, 92, 255, 60))
+        cv.circle((495, 122), 29, (122, 92, 255))
+        for j, dx in enumerate((-12, -4, 4, 12)):
+            h = 4 + 10 * abs(math.sin(a * 2 + j))
+            cv.rr((492 + dx, 122 - h, 498 + dx, 122 + h), 3, WHITE)
+        for y in (284, 322):                                  # остальной интерфейс приглушён
+            cv.rr((398, y, 592, y + 28), 10, (32, 38, 66))
+        g = 4 + 7 * k
+        cv.rr((394 - g, 188 - g, 596 + g, 260 + g), 18 + g, (255, 196, 40, int(50 + 60 * k)))
+        cv.rr((394, 188, 596, 260), 18, WHITE, GOLD, 3)
+        cv.circle((424, 224), 18, (122, 92, 255))
+        cv.rr((419, 212, 429, 229), 5, WHITE)                 # микрофон
+        cv.line([(415, 224), (417, 231), (424, 234), (431, 231), (433, 224)], WHITE, 2)
+        cv.line([(424, 234), (424, 238)], WHITE, 2)
+        cv.text((450, 214), "Поговорить с ИИ", 14, INK, True, "lm")
+        cv.text((450, 235), "можно перебивать", 12, GREY, False, "lm")
+        x = 372 - 10 * k                                      # стрелка на кнопку
+        cv.line([(x - 62, 224), (x, 224)], GOLD, 6)
+        cv.line([(x - 16, 210), (x, 224), (x - 16, 238)], GOLD, 6)
+        frames.append(cv.img.resize((640, 360), Image.LANCZOS))
+    out = io.BytesIO()
+    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], duration=80, loop=0, optimize=True)
+    return out.getvalue()
+
+
+def vp_kb(uid: int, optout_btn: bool = True) -> InlineKeyboardMarkup:
+    from aiogram.types import WebAppInfo
+    rows = [[InlineKeyboardButton(text="🎙 Поговорить с ИИ",
+                                  web_app=WebAppInfo(url=WEBHOOK_BASE.rstrip("/") + "/cc"))]]
+    if optout_btn:                       # та же кнопка отказа, что и в рекламе
+        base = ad_kb(uid, False).inline_keyboard
+        rows += [r for r in ad_kb(uid, True).inline_keyboard if r not in base]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_voice_post(uid: int, optout_btn: bool = True) -> bool:
+    if _vp["gif"] is None and not _vp["fid"] and gfx_ready():
+        try:
+            _vp["gif"] = await asyncio.to_thread(make_voice_anim)
+        except Exception as e:
+            print("Пост про собеседника: не удалось нарисовать GIF:", e)
+    for _ in range(3):
+        media = _vp["fid"] or (BufferedInputFile(_vp["gif"], "voice.gif") if _vp["gif"] else None)
+        try:
+            kb = vp_kb(uid, optout_btn)
+            if media:
+                msg = await bot.send_animation(uid, media, caption=VP_TEXT, reply_markup=kb, parse_mode="HTML")
+                if msg.animation:
+                    _vp["fid"] = msg.animation.file_id
+            else:
+                await bot.send_message(uid, VP_TEXT, reply_markup=kb, parse_mode="HTML")
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:
+            blocked = promo_state()["blocked"]
+            if uid not in blocked:
+                blocked.append(uid)
+            return False
+        except Exception as e:
+            print("Пост про собеседника: ошибка отправки", uid, e)
+            return False
+    return False
+
+
+def vp_audience() -> list[int]:
+    if "all" in restrictions.get("global", []):
+        return []
+    p = promo_state()
+    skip = set(p["optout"]) | set(p["blocked"])
+    return [u for u in audience("a") if u > 0 and u not in skip]
+
+
+async def run_voice_post(admin_id: int, ids: list[int]) -> None:
+    ok = 0
+    try:
+        for uid in ids:
+            ok += await send_voice_post(uid)
+            await asyncio.sleep(BC_DELAY)
+        _save_premium()
+    finally:
+        _vp["running"] = False
+    await _dm(admin_id, f"🎙 Пост отправлен\n✅ Доставлено: {ok}\n❌ Не доставлено: {len(ids) - ok}")
+
+
 def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     text = "🛠 <b>Админ-панель</b>\n\n"
     if has_perm(uid, "stats"):
@@ -5709,7 +5841,10 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     items.append((None, "🎼 Токены Claude", "adm:ox"))
     if newyear:                                                     # NY
-        items.extend(newyear.menu_items())                          # NY
+        items.extend(upd_split(newyear.menu_items())[0])            # NY
+    if is_main(uid) or any(p is None or has_perm(uid, p) for p, _, _ in
+                           upd_split(newyear.menu_items() if newyear else [])[1]):
+        items.append((None, "🆕 Обновления", "adm:up"))
     if is_main(uid):
         items.append((None, "🧠 Выбор ИИ", "adm:aip"))
         items.append((None, "💎 Premium", "adm:pa"))
@@ -8177,7 +8312,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
                "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
                "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
-               "adv", "advt", "advc", "advgo", "vc", "vcp", "vcs", "aib", "aibm", "aichk", "aiall", "aipl", "rq", "rqu", "rqd"):
+               "adv", "advt", "advc", "advgo", "vp", "vpt", "vpc", "vpgo", "vc", "vcp", "vcs", "aib", "aibm", "aichk", "aiall", "aipl", "rq", "rqu", "rqd"):
         need = "main"
     elif act in ("ul", "find", "blk", "blks", "blkx") or (act == "u" and arg != "g"):
         need = "users"
@@ -8200,6 +8335,40 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         return
     if need and need != "main" and not has_perm(admin_id, need):
         await cq.answer("Нет доступа к этому разделу", show_alert=True)
+        return
+
+    if act == "up":
+        await show(upd_view(admin_id))
+        await cq.answer()
+        return
+    if act in ("vp", "vpt", "vpc", "vpgo"):
+        back = [btn("⬅️ К обновлениям", "adm:up")]
+        note = None
+        if not WEBHOOK_BASE:
+            note = "Приложение работает только в webhook-режиме"
+        elif act == "vp":
+            await show(("🎙 <b>Пост про ИИ-собеседника</b>\n\nСначала посмотри тест, потом отправляй.",
+                        InlineKeyboardMarkup(inline_keyboard=[
+                            [btn("👁 Показать мне (тест)", "adm:vpt")],
+                            [btn(f"👥 Отправить всем ({len(vp_audience())})", "adm:vpc")], back])))
+        elif act == "vpt":
+            await cq.answer("⏳ Рисую GIF…")
+            if not await send_voice_post(admin_id, optout_btn=False):
+                await _dm(admin_id, "⚠️ Не удалось отправить тест, подробности в логах.")
+            return
+        elif _vp["running"]:
+            note = "Рассылка уже идёт"
+        elif act == "vpc":
+            await show((f"🎙 Отправить пост всем?\nПолучателей: <b>{len(vp_audience())}</b>",
+                        InlineKeyboardMarkup(inline_keyboard=[
+                            [btn("✅ Отправить", "adm:vpgo"), btn("❌ Отмена", "adm:vp")]])))
+        else:
+            _vp["running"] = True
+            ids_ = vp_audience()
+            asyncio.create_task(run_voice_post(admin_id, ids_))
+            await show((f"🎙 Отправляю ({len(ids_)}). Пришлю отчёт.",
+                        InlineKeyboardMarkup(inline_keyboard=[back])))
+        await cq.answer(note, show_alert=bool(note))
         return
 
     if act == "vc":
