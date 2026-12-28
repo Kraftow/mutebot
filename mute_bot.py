@@ -58,7 +58,9 @@ import contextvars
 import hashlib
 import io
 import json
+import math
 import os
+import tempfile
 import random
 import re
 from collections import OrderedDict, defaultdict, deque
@@ -104,6 +106,7 @@ UNMUTE_CMDS = {".размут", ".unmute"}
 STOP_CMDS = {".стоп", ".stop"}
 HELP_CMDS = {".хелп", ".help", ".команды"}
 DRAW_CMDS = {".рисуй", ".draw", ".img"}
+GIF_CMDS = {".гифка", ".гиф", ".gif"}
 VIDEO_CMDS = {".видео", ".video", ".vid"}
 EDIT_CMDS = {".фото", ".edit", ".правка"}
 ENHANCE_CMDS = {".улучши", ".улучшить", ".enhance"}
@@ -437,6 +440,7 @@ HELP_TEXT = (
     ".кубик .дартс .боулинг .баскет .футбол .слоты — игры\n"
     ".type текст — эффект печатания\n"
     ".рисуй промпт — нарисовать картинку\n"
+    ".гифка промпт — анимированная картинка (бесплатно)\n"
     ".видео промпт — сгенерировать видео ИИ (только главные админы)\n"
     ".фото промпт ответом на фото — отредактировать фото по описанию\n"
     ".фото ответом на фото (без текста) — меню с кнопками в чат с ботом\n"
@@ -1433,6 +1437,88 @@ async def draw_cmd(m: Message) -> None:
     await run_draw(conn_id, chat_id, msg_id, prompt, owner_id, "cf")
 
 
+# --- .гифка: видеомодель Pollinations (админы), иначе картинка Cloudflare + Pillow ---
+def _zoom_gif_sync(data: bytes, size: int = 480, frames: int = 36) -> bytes:
+    """Зацикленный GIF: плавный наезд на картинку и обратно."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    w, h = img.size
+    out = []
+    for i in range(frames):
+        t = (1 - math.cos(2 * math.pi * i / frames)) / 2      # 0 → 1 → 0
+        k = 0.2 * t / 2                                       # до 20% приближения
+        box = (w * k, h * k, w * (1 - k), h * (1 - k))
+        out.append(img.resize((size, size), Image.LANCZOS, box=box))
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:], duration=80, loop=0)
+    return buf.getvalue()
+
+
+GIF_VIDEO_MODEL = os.getenv("GIF_VIDEO_MODEL", "ltx-2.3")   # модель для «живых» гифок
+
+
+async def mute_video(video: bytes) -> bytes:
+    """Убирает звук: ролик без звука Telegram показывает как гифку."""
+    import imageio_ffmpeg
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = os.path.join(d, "in.mp4"), os.path.join(d, "out.mp4")
+        with open(src, "wb") as f:
+            f.write(video)
+        proc = await asyncio.create_subprocess_exec(
+            imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-i", src,
+            "-an", "-c:v", "copy", "-movflags", "+faststart", dst)
+        if await proc.wait():
+            raise RuntimeError("ffmpeg не смог обработать видео")
+        with open(dst, "rb") as f:
+            return f.read()
+
+
+async def live_gif(prompt: str, owner_id: int) -> bytes:
+    better = await ask_ai([{"role": "user", "content": prompt[:500]}], AI_SYSTEM_VIDEO,
+                          uid=owner_id)
+    if not better.startswith("⚠️"):
+        prompt = better.strip().strip('"')
+    async with video_sem:
+        return await mute_video(await video_pollinations(prompt, GIF_VIDEO_MODEL))
+
+
+async def gif_cmd(m: Message) -> None:
+    conn_id, chat_id = m.business_connection_id, m.chat.id
+    prompt = cmd_arg(m) or source_text(m)
+    if not prompt:
+        await temp_notice(m, "⚠️ Напиши: .гифка описание")
+        return
+    owner_id = await get_owner_id(conn_id)
+    msg_id = await replace_text(m, "🎞 Делаю гифку...")
+    # живая анимация тратит Pollen владельца бота — только главным админам
+    if owner_id in ADMIN_IDS and IMG_API_KEY:
+        try:
+            data = await live_gif(prompt, owner_id)
+            await bot.send_animation(chat_id, BufferedInputFile(data, "anim.mp4"),
+                                     business_connection_id=conn_id)
+            await delete_msg(conn_id, msg_id, chat_id)
+            return
+        except Exception as e:                  # нет Pollen и т.п. — делаем простую гифку
+            print("Живая гифка не вышла:", e)
+            msg_id = await set_text(conn_id, chat_id, msg_id,
+                                    "🎞 Видеомодель недоступна, делаю простую гифку...")
+    try:
+        if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+            raise RuntimeError("не настроено (CF_ACCOUNT_ID, CF_API_TOKEN)")
+        if IMG_ENHANCE:
+            better = await ask_ai([{"role": "user", "content": prompt[:500]}], AI_SYSTEM_IMG,
+                                  uid=owner_id)
+            if not better.startswith("⚠️"):
+                prompt = better.strip().strip('"')
+        data = await asyncio.to_thread(_zoom_gif_sync, await img_cloudflare(prompt))
+        await bot.send_animation(chat_id, BufferedInputFile(data, "anim.gif"),
+                                 business_connection_id=conn_id)
+        await delete_msg(conn_id, msg_id, chat_id)
+    except Exception as e:
+        mid = await set_text(conn_id, chat_id, msg_id, f"⚠️ Не удалось сделать гифку: {e}"[:300])
+        asyncio.create_task(delete_later(conn_id, mid, 10))
+
+
 @dp.callback_query(F.data.startswith("draw:"))
 async def on_draw_choice(cq: CallbackQuery) -> None:
     try:
@@ -2279,7 +2365,7 @@ async def handle(m: Message, is_new: bool) -> None:
         cmd = text.lower()
         first = cmd.split(maxsplit=1)[0] if cmd else ""
         if is_new and (first in (".ии", ".ai", ".текст", ".text") or any(first in group for group in (
-                DRAW_CMDS, VIDEO_CMDS, EDIT_CMDS, PHOTO_CMDS, TTS_CMDS,
+                DRAW_CMDS, GIF_CMDS, VIDEO_CMDS, EDIT_CMDS, PHOTO_CMDS, TTS_CMDS,
                 EXPLAIN_CMDS, FIX_CMDS, CODE_CMDS, PREM_BIZ_CMDS))):
             log_request(m.from_user.id, "✉️ Команда в чате", text)
         if is_new and not text.startswith('.'):
@@ -2332,6 +2418,8 @@ async def handle(m: Message, is_new: bool) -> None:
             asyncio.create_task(rates_cmd(m))
         elif first in DRAW_CMDS:
             asyncio.create_task(draw_cmd(m))
+        elif first in GIF_CMDS:
+            asyncio.create_task(gif_cmd(m))
         elif first in VIDEO_CMDS:
             asyncio.create_task(video_cmd(m))
         elif first in EDIT_CMDS:
@@ -3794,7 +3882,7 @@ def cmd_feature(cmd: str) -> str | None:
     if cmd in {".курс", ".kurs", ".rates"}:
         return "rates"
     first = cmd.split(maxsplit=1)[0] if cmd else ""
-    for names, feat in ((DRAW_CMDS, "draw"), (EDIT_CMDS, "draw"), (PHOTO_CMDS, "draw"), (TTS_CMDS, "tts"),
+    for names, feat in ((DRAW_CMDS, "draw"), (GIF_CMDS, "draw"), (EDIT_CMDS, "draw"), (PHOTO_CMDS, "draw"), (TTS_CMDS, "tts"),
                         (EXPLAIN_CMDS, "explain"), (FIX_CMDS, "fix"),
                         (CODE_CMDS, "code")):
         if first in names:
@@ -7062,6 +7150,7 @@ START_SECTIONS: dict[str, tuple[str, str]] = {
         "<code>.фото промпт</code> — отредактирует фото по описанию. "
         "Просто <code>.фото</code> — пришлю меню с кнопками сюда\n\n"
         "<code>.рисуй промпт</code> — нарисует картинку по описанию\n"
+        "<code>.гифка промпт</code> — сделает гифку по описанию\n"
         "<code>.видео промпт</code> — сгенерирует видео (только главные админы)\n"
         "<code>.озвучь текст</code> — озвучит текст или сообщение, на которое ответил\n\n"
         "🖼 Фото с подписью, присланное мне, редактируется по описанию. "
