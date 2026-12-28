@@ -2007,7 +2007,36 @@ async def wav_to_ogg(wav: bytes) -> bytes:
     return out
 
 
-async def tts_gemini(text: str) -> bytes:
+# Голоса Gemini: имя -> (пол, характер)
+TTS_VOICES = {n: (g, d) for n, g, d in (l.split(":") for l in (
+    "Sulafat:♀:тёплый Vindemiatrix:♀:нежный Achernar:♀:мягкий Aoede:♀:лёгкий Kore:♀:уверенный "
+    "Leda:♀:юный Zephyr:♀:яркий Autonoe:♀:звонкий Despina:♀:плавный Callirrhoe:♀:спокойный "
+    "Erinome:♀:чёткий Gacrux:♀:зрелый Laomedeia:♀:бодрый Pulcherrima:♀:напористый "
+    "Charon:♂:дикторский Puck:♂:бодрый Achird:♂:дружелюбный Algieba:♂:плавный "
+    "Algenib:♂:хриплый Alnilam:♂:твёрдый Orus:♂:уверенный Enceladus:♂:с_придыханием "
+    "Fenrir:♂:энергичный Iapetus:♂:чёткий Umbriel:♂:спокойный Rasalgethi:♂:деловой "
+    "Sadachbia:♂:живой Sadaltager:♂:знающий Schedar:♂:ровный Zubenelgenubi:♂:непринуждённый"
+).split())}
+TTS_SAMPLE = "Привет! Вот так звучит мой голос. Надеюсь, он тебе понравится."
+tts_samples: dict[str, str] = {}      # голос -> file_id примера, чтобы не тратить лимит
+
+
+def tts_current_voice() -> str:
+    return media_model("tts", GEMINI_TTS_VOICE)
+
+
+def voice_view() -> tuple[str, InlineKeyboardMarkup]:
+    cur = tts_current_voice()
+    buttons = [btn(f"{'✅ ' if n == cur else ''}{g} {n} · {d.replace('_', ' ')}", f"adm:vcp:{n}")
+               for n, (g, d) in TTS_VOICES.items()]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([btn("⬅️ В меню", "adm:menu")])
+    text = (f"🎙 <b>Голос для .озвучь</b>\n\nСейчас: <b>{html_escape(cur)}</b>\n\n"
+            "Нажми на голос, и я пришлю пример. Выбрать его можно кнопкой под примером.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def tts_gemini(text: str, voice: str | None = None) -> bytes:
     key = AI_PROVIDERS["gemini"]["key"]
     if not key:
         raise RuntimeError("не задан GEMINI_API_KEY")
@@ -2018,7 +2047,7 @@ async def tts_gemini(text: str) -> bytes:
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {
-                "prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}},
+                "prebuiltVoiceConfig": {"voiceName": voice or tts_current_voice()}}},
         },
     }
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as http:
@@ -5496,6 +5525,7 @@ def menu_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         items.append((None, "🧠 Выбор ИИ", "adm:aip"))
         items.append((None, "💎 Premium", "adm:pa"))
         items.append((None, "🛡 Админы", "adm:ads"))
+        items.append((None, "🎙 Голос", "adm:vc"))
         items.append((None, "📝 Запросы пользователей", "adm:rq:0"))
     vis = [btn(t, d) for perm, t, d in items if perm is None or has_perm(uid, perm)]
     if not vis:
@@ -7955,7 +7985,7 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
                "aip", "aips", "aipt", "aim", "aimx", "aimh", "aimp", "aimm", "aimr",
                "aic", "aics", "aicp", "aicr", "aicc", "oxl", "oxu", "oxs", "oxr",
                "pa", "pag", "pax", "pac", "pp", "ppe", "ppa", "ppt", "ppf", "ppd", "ppr",
-               "adv", "advt", "advc", "advgo", "aib", "aibm", "aichk", "aiall", "aipl", "rq", "rqu", "rqd"):
+               "adv", "advt", "advc", "advgo", "vc", "vcp", "vcs", "aib", "aibm", "aichk", "aiall", "aipl", "rq", "rqu", "rqd"):
         need = "main"
     elif act in ("ul", "find", "blk", "blks", "blkx") or (act == "u" and arg != "g"):
         need = "users"
@@ -7978,6 +8008,32 @@ async def on_admin_cb(cq: CallbackQuery) -> None:
         return
     if need and need != "main" and not has_perm(admin_id, need):
         await cq.answer("Нет доступа к этому разделу", show_alert=True)
+        return
+
+    if act == "vc":
+        await show(voice_view())
+        await cq.answer()
+        return
+    if act in ("vcp", "vcs"):
+        if arg not in TTS_VOICES:
+            await cq.answer("Нет такого голоса", show_alert=True)
+            return
+        if act == "vcs":
+            set_media_model("tts", arg)
+            await cq.answer(f"✅ Теперь .озвучь говорит голосом {arg}", show_alert=True)
+            return
+        await cq.answer("🎙 Готовлю пример...")
+        chat_id = cq.message.chat.id
+        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("✅ Выбрать этот голос", f"adm:vcs:{arg}")]])
+        try:
+            audio = tts_samples.get(arg) or BufferedInputFile(
+                await tts_gemini(TTS_SAMPLE, arg), "voice.ogg")
+            sent = await bot.send_voice(chat_id, audio, caption=f"Пример: {arg}", reply_markup=kb)
+            tts_samples[arg] = sent.voice.file_id
+        except Exception as e:
+            print("Ошибка примера голоса:", e)
+            await bot.send_message(chat_id, f"⚠️ Не удалось записать пример {arg}: {e}"[:300],
+                                   parse_mode=None)
         return
 
     if act == "menu":
