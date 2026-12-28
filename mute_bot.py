@@ -10283,8 +10283,14 @@ def run_webhook() -> None:
     app.router.add_get("/", health)
     _ny_setup(app)                                                  # NY
     import ccapp
+    def cc_voice(uid: int):
+        """Ключи Gemini для голосового режима; None — нет доступа (бета: только главные админы)."""
+        if uid not in ADMIN_IDS:
+            return None
+        return [k for _, k in ai_key_attempts("gemini", AI_PROVIDERS["gemini"], uid)]
+
     ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS, cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel,
-                 cc_settings, cc_setsettings, cc_admin, cc_adminact, log_fn=log_request)
+                 cc_settings, cc_setsettings, cc_admin, cc_adminact, log_fn=log_request, voice_fn=cc_voice)
     SimpleRequestHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET
     ).register(app, path=WEBHOOK_PATH)
