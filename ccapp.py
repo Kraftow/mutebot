@@ -40,7 +40,9 @@ LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
 # первая модель основная, вторая — запасная
 VOICE_MODELS = [os.getenv("GEMINI_LIVE_MODEL", "gemini-4-live"), "gemini-3.1-flash-live-preview"]
 VOICE_NAME = os.getenv("GEMINI_LIVE_VOICE", "Puck")
-VOICE_MAX_SEC = 15 * 60
+VOICE_FREE_SEC = 3 * 60                          # лимит одного разговора без Premium
+VOICE_FREE_SLOTS = int(os.getenv("VOICE_FREE_SLOTS", "3"))   # одновременных разговоров без Premium
+voice_free: set = set()
 VOICE_SYSTEM = ("Ты живой дружелюбный собеседник в голосовом разговоре. Говори на языке собеседника, "
                 "естественно и коротко, без списков и разметки. Ты ИИ и не выдаёшь себя за человека.")
 voice_busy: set = set()
@@ -75,9 +77,6 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
           models_fn=None, setmodel_fn=None, settings_fn=None, setset_fn=None, admin_fn=None, adminact_fn=None, log_fn=None, voice_fn=None) -> None:
     async def page(_: web.Request) -> web.Response:
         return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-cache"})
-
-    async def games_js(_: web.Request) -> web.Response:
-        return web.FileResponse(os.path.join(os.path.dirname(HTML_PATH), "games.js"), headers={"Cache-Control": "no-cache"})
 
     async def auth(req: web.Request):
         init_data = req.headers.get("X-Init-Data", "")
@@ -284,7 +283,7 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
         except Exception as e:
             return web.json_response({"ok": False, "error": f"Ошибка: {e}"[:200]})
 
-    # ---------- Голосовой разговор (бета): браузер <-> бот <-> Gemini Live ----------
+    # ---------- Голосовой разговор: браузер <-> бот <-> Gemini Live ----------
     async def voice(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25, max_msg_size=1 << 20)
         await ws.prepare(req)
@@ -302,68 +301,101 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
             u = None
         keys = voice_fn(u["id"]) if u and voice_fn else None
         if keys is None:
-            return await fail("Нет доступа: бета только для главных админов")
+            return await fail("Открой приложение из Telegram")
         if not keys:
             return await fail("Не задан GEMINI_API_KEY")
         uid = u["id"]
+        limit = None if has_full_ai(uid) else VOICE_FREE_SEC
         if uid in voice_busy:
             return await fail("Разговор уже идёт на другом устройстве")
+        if limit and len(voice_free) >= VOICE_FREE_SLOTS:
+            return await fail("Все линии заняты, попробуй через пару минут. У Premium очереди нет.")
         voice_busy.add(uid)
+        if limit:
+            voice_free.add(uid)
         try:
             async with ClientSession() as ses:
-                up, why = None, ""
-                for model in VOICE_MODELS:
-                    for key in keys:
-                        try:
-                            up = await ses.ws_connect(LIVE_URL, headers={"x-goog-api-key": key},
-                                                      heartbeat=25, max_msg_size=8 << 20, timeout=15)
-                            await up.send_json({"setup": {
-                                "model": f"models/{model}",
-                                "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-                                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE_NAME}}}},
-                                "systemInstruction": {"parts": [{"text": VOICE_SYSTEM}]},
-                                "inputAudioTranscription": {}, "outputAudioTranscription": {}}})
-                            first = await up.receive(timeout=15)
-                            if first.type in (WSMsgType.TEXT, WSMsgType.BINARY) and "setupComplete" in json.loads(first.data):
-                                break
-                            why = str(first.extra or first.data)[:200]
-                        except (ClientError, asyncio.TimeoutError, ValueError, OSError) as e:
-                            why = type(e).__name__
-                        if up is not None:
-                            await up.close()
-                        up = None
-                    if up is not None:
-                        break
+                up, why = await voice_connect(ses, keys)
                 if up is None:
                     print("Голосовой режим: не удалось подключиться:", why)
-                    return await fail(f"Gemini не подключился (возможно, исчерпан бесплатный лимит). {why}")
-                await ws.send_json({"ready": True})
+                    return await fail("Голосовой ИИ сейчас недоступен, попробуй позже")
+                await ws.send_json({"ready": True, "limit": limit})
+                state = {"up": up}
 
                 async def to_google():
                     async for m in ws:          # из браузера принимаем только звук
                         if m.type == WSMsgType.TEXT:
-                            await up.send_json({"realtimeInput": {"audio": {
-                                "data": m.data, "mimeType": "audio/pcm;rate=16000"}}})
+                            try:
+                                await state["up"].send_json({"realtimeInput": {"audio": {
+                                    "data": m.data, "mimeType": "audio/pcm;rate=16000"}}})
+                            except (ClientError, ConnectionError, RuntimeError):
+                                pass            # идёт переподключение
 
                 async def to_browser():
-                    async for m in up:
-                        if m.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    handle = None
+                    while True:
+                        since = time.time()
+                        async for m in state["up"]:
+                            if m.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
+                                continue
                             d = json.loads(m.data)
                             if "serverContent" in d:
                                 await ws.send_json(d["serverContent"])
+                            r = d.get("sessionResumptionUpdate") or {}
+                            if r.get("resumable") and r.get("newHandle"):
+                                handle = r["newHandle"]
+                            if "goAway" in d:
+                                break
+                        # Google закрывает соединение каждые несколько минут: продолжаем тот же разговор
+                        await state["up"].close()
+                        if not handle or time.time() - since < 10:
+                            return
+                        new, _ = await voice_connect(ses, keys, handle)
+                        if new is None:
+                            return
+                        state["up"] = new
 
                 tasks = [asyncio.create_task(to_google()), asyncio.create_task(to_browser())]
                 try:
-                    await asyncio.wait(tasks, timeout=VOICE_MAX_SEC, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait(tasks, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        await fail("3 минуты закончились. С Premium можно говорить без лимита.")
                 finally:
                     for t in tasks:
                         t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                    await up.close()
+                    await state["up"].close()
                     await ws.close()
         finally:
             voice_busy.discard(uid)
+            voice_free.discard(uid)
         return ws
+
+    async def voice_connect(ses, keys, handle=None):
+        why = ""
+        for model in VOICE_MODELS:
+            for key in keys:
+                up = None
+                try:
+                    up = await ses.ws_connect(LIVE_URL, headers={"x-goog-api-key": key},
+                                              heartbeat=25, max_msg_size=8 << 20, timeout=15)
+                    await up.send_json({"setup": {
+                        "model": f"models/{model}",
+                        "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
+                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE_NAME}}}},
+                        "systemInstruction": {"parts": [{"text": VOICE_SYSTEM}]},
+                        "inputAudioTranscription": {}, "outputAudioTranscription": {},
+                        "contextWindowCompression": {"slidingWindow": {}},
+                        "sessionResumption": {"handle": handle} if handle else {}}})
+                    first = await up.receive(timeout=15)
+                    if first.type in (WSMsgType.TEXT, WSMsgType.BINARY) and "setupComplete" in json.loads(first.data):
+                        return up, ""
+                    why = str(first.extra or first.data)[:200]
+                except (ClientError, asyncio.TimeoutError, ValueError, OSError) as e:
+                    why = type(e).__name__
+                if up is not None:
+                    await up.close()
+        return None, why
 
     app.router.add_get("/api/cc/voice", voice)
     app.router.add_post("/api/cc/env/{op}", env)
@@ -378,7 +410,6 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
     app.router.add_post("/api/cc/trial", trial)
     app.router.add_post("/api/cc/profile", profile)
     app.router.add_get("/cc", page)
-    app.router.add_get("/cc/games.js", games_js)
     app.router.add_post("/api/cc/init", init)
     app.router.add_post("/api/cc/chat", chat)
     app.router.add_post("/api/cc/send", send)

@@ -181,7 +181,8 @@ svg.bg{pointer-events:none}
 .grid.sm .cat{min-height:88px;padding:12px}.grid.sm .cat.w{min-height:72px}
 </style></head><body>
 <header><div class="logo">&gt;_</div><h1 id="bs">Claude Code</h1><span class="chip" id="model">…</span><span class="sp"></span>
-<button class="ib" id="bv" title="Голосовой разговор (бета)" style="display:none">🎙</button><button class="ib" id="bh" title="История">🕘</button><button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bt" title="Тема">☾</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
+<button class="ib" id="bh" title="История">🕘</button><button class="ib" id="bf" title="Файлы">▤</button><button class="ib" id="bt" title="Тема">☾</button><button class="ib" id="bn" title="Новая сессия">＋</button></header>
+<button id="bv" style="display:none"><span class="vi" aria-hidden="true">🎙</span><span><b>Поговорить с ИИ</b><small id="bvs">голосом, можно перебивать</small></span></button>
 <div class="tabs"><button class="tab on" data-t="guide">Команды</button><button class="tab" data-t="code">Claude Code</button><button class="tab" data-t="me">Профиль</button><button class="tab" data-t="st">Настройки</button><button class="tab" data-t="env" style="display:none">Среда</button></div>
 <main><div id="code"><div id="feed"></div>
 <div id="bar"><div id="att"></div><div class="box"><button class="clip" id="cl" title="Прикрепить файл">📎</button><button class="clip" id="tp" title="Шаблоны задач">📋</button><input type="file" id="fi" multiple hidden><textarea id="in" rows="1" placeholder="Опиши задачу или вставь код…"></textarea><button id="go">↑</button></div></div>
@@ -921,12 +922,16 @@ $('#sheet').addEventListener('input',e=>{
 $('#sheet').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='hrn'){e.preventDefault();const ok=document.querySelector('[data-hok]');if(ok)ok.click()}});
 $('#bh').onclick=sess;$('#tp').onclick=tpl;
 
-guide();show('guide');async function init(){try{const d=await api('init');INITERR=d.ok===false?(d.error||'сервер не ответил'):'';ADM=!!d.admin;document.getElementById('bv').style.display=d.voice?'':'none';ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=INITERR?'ошибка':(d.model||'авто');lockText();$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
+guide();show('guide');async function init(){try{const d=await api('init');INITERR=d.ok===false?(d.error||'сервер не ответил'):'';ADM=!!d.admin;document.getElementById('bv').style.display=d.voice?'':'none';document.getElementById('bvs').textContent=d.premium?'Голосом, без лимита':'Голосом, до 3 минут за разговор';ENVON=!!d.env;document.querySelector('[data-t=env]').style.display=ENVON?'':'none';{const r=JSON.stringify(d.run||{});if(r!==JSON.stringify(RUN)){RUN=d.run||{};render()}}$('#model').textContent=INITERR?'ошибка':(d.model||'авто');lockText();$('#lock').classList.toggle('on',!d.premium)}catch(e){$('#model').textContent='офлайн'}}
 render();init();
 </script>
-<script src="/cc/games.js" defer></script>
+
 <!-- NY-START --><script src="/ny/ny.js" defer></script><!-- NY-END -->
 <style>
+#bv{flex:none;display:flex;align-items:center;gap:12px;margin:8px 12px;padding:10px 16px;border:0;border-radius:18px;background:linear-gradient(120deg,#6a4cf0,#b4418e);color:#fff;font:inherit;text-align:left;cursor:pointer;box-shadow:0 4px 16px #6a4cf066}
+#bv .vi{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:#fff3;font-size:21px}
+#bv b{display:block;font-size:16px}#bv small{display:block;opacity:.9}
+#bv:active{transform:scale(.98)}#bv:focus-visible{outline:3px solid var(--gold)}
 #vc{position:fixed;inset:0;z-index:999;background:var(--bg);color:var(--tx);display:none;flex-direction:column;align-items:center;justify-content:space-between;padding:calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));text-align:center}
 #vc.on{display:flex}
 #vorb{width:150px;height:150px;border-radius:50%;background:var(--vio);transform:scale(var(--l,1));transition:transform .08s}
@@ -937,7 +942,7 @@ render();init();
 @media(prefers-reduced-motion:reduce){#vorb{transform:none}}
 </style>
 <div id="vc" role="dialog" aria-label="Голосовой разговор">
-<div><b>Голосовой разговор (бета)</b><div id="vst" aria-live="polite"></div></div>
+<div><b>Голосовой разговор</b><div id="vst" aria-live="polite"></div><div id="vtm"></div><small>Разговор обрабатывает Google Gemini и может использовать его для обучения. Не называйте личные данные.</small></div>
 <div id="vorb"></div>
 <div id="vtx"></div>
 <div><button id="vmute">Выключить микрофон</button><button id="vend">Завершить</button></div>
@@ -957,7 +962,7 @@ const status=t=>q('vst').textContent=t;
 function level(v,me){q('vorb').classList.toggle('me',me);q('vorb').style.setProperty('--l',1+Math.min(v*2.5,.5))}
 function shut(){for(const n of S.q){try{n.stop()}catch(e){}}S.q.clear();S.t=0}
 function stop(msg){
-  if(!S)return;const s=S;shut();S=null;
+  if(!S)return;const s=S;clearInterval(s.iv);q('vtm').textContent='';shut();S=null;
   if(s.ws){s.ws.onclose=null;s.ws.close()}
   if(s.mic)s.mic.getTracks().forEach(t=>t.stop());
   s.ctx.close();level(0,false);
@@ -1005,7 +1010,8 @@ async function start(){
     ws.onmessage=e=>{
       if(S!==s)return;const m=JSON.parse(e.data);
       if(m.error)return stop(m.error);
-      if(m.ready){s.ready=true;status('Говорите. Перебивать можно.')}
+      if(m.ready){s.ready=true;status('Говорите. Перебивать можно.');
+        if(m.limit){const end=Date.now()+m.limit*1000,tick=()=>{const n=Math.max(0,Math.ceil((end-Date.now())/1000));q('vtm').textContent='Осталось '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0')};tick();s.iv=setInterval(tick,500)}}
       if(m.interrupted)shut();
       for(const p of (m.modelTurn&&m.modelTurn.parts)||[])if(p.inlineData)play(p.inlineData.data);
       if(m.inputTranscription)say('Вы',m.inputTranscription.text||'');

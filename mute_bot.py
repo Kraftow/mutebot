@@ -10284,9 +10284,7 @@ def run_webhook() -> None:
     _ny_setup(app)                                                  # NY
     import ccapp
     def cc_voice(uid: int):
-        """Ключи Gemini для голосового режима; None — нет доступа (бета: только главные админы)."""
-        if uid not in ADMIN_IDS:
-            return None
+        """Ключи Gemini для голосового режима (доступен всем; лимит времени считает ccapp)."""
         return [k for _, k in ai_key_attempts("gemini", AI_PROVIDERS["gemini"], uid)]
 
     ccapp.setup(app, dp, bot, TOKEN, WEBHOOK_BASE, ask_ai, has_full_ai, user_ai_pick, AI_PROVIDERS, cc_profile, cc_invoice, cc_trial, cc_models, cc_setmodel,
