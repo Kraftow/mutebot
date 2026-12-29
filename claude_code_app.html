@@ -999,7 +999,8 @@ async function start(){
     s.ctx.createMediaStreamSource(mic).connect(node);node.connect(s.ctx.destination);
     node.port.onmessage=e=>{
       if(S!==s||!s.ready||s.ws.readyState!==1)return;
-      if(s.muted)new Int16Array(e.data).fill(0);
+      // громкая связь: пока ИИ говорит (и чуть после), микрофон не передаётся, чтобы он не слышал себя
+      if(s.muted||(!s.head&&s.t&&s.ctx.currentTime<s.t+.6))new Int16Array(e.data).fill(0);
       const a=new Int16Array(e.data);let sum=0;for(const v of a)sum+=v*v;
       if(!s.q.size)level(Math.sqrt(sum/a.length)/32768,true);
       s.ws.send(btoa(String.fromCharCode(...new Uint8Array(e.data))));
@@ -1010,16 +1011,24 @@ async function start(){
     ws.onmessage=e=>{
       if(S!==s)return;const m=JSON.parse(e.data);
       if(m.error)return stop(m.error);
-      if(m.ready){s.ready=true;status('Говорите. Перебивать можно.');
+      if(m.ready){s.ready=true;status(hint());
         if(m.limit){const end=Date.now()+m.limit*1000,tick=()=>{const n=Math.max(0,Math.ceil((end-Date.now())/1000));q('vtm').textContent='Осталось '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0')};tick();s.iv=setInterval(tick,500)}}
-      if(m.interrupted)shut();
-      for(const p of (m.modelTurn&&m.modelTurn.parts)||[])if(p.inlineData)play(p.inlineData.data);
+      if(m.site)status({start:'Пишу проект… файлы придут в чат бота',done:'Проект отправлен в чат ✅',fail:'Проект не получился, попробуйте ещё раз'}[m.site]);
+      if(m.interrupted){s.skip=false;shut()}
+      if(m.modelTurn)s.gen=true;
+      for(const p of (m.modelTurn&&m.modelTurn.parts)||[])if(p.inlineData&&!s.skip)play(p.inlineData.data);
+      if(m.turnComplete){s.gen=false;s.skip=false}
       if(m.inputTranscription)say('Вы',m.inputTranscription.text||'');
       if(m.outputTranscription)say('ИИ',m.outputTranscription.text||'');
     };
   }catch(e){if(S===s)stop(e.name==='NotAllowedError'?'Нет доступа к микрофону. Разрешите его для Telegram в настройках телефона.':'Не удалось запустить звук: '+e.message)}
 }
-q('bv').onclick=start;
+const hint=()=>S&&S.head?'Говорите. Перебивать можно голосом.':'Говорите. Чтобы перебить, нажмите на шар.';
+const hb=q('vmute').cloneNode();hb.id='vhead';q('vmute').before(hb);
+const mode=on=>hb.textContent=on?'Режим: наушники':'Режим: громкая связь';
+hb.onclick=()=>{if(!S)return;S.head=!S.head;mode(S.head);status(hint())};
+q('vorb').onclick=()=>{if(!S||!S.q.size)return;S.skip=S.gen;shut();level(0,false)};
+q('bv').onclick=()=>{mode(false);start()};
 q('vend').onclick=()=>{if(S)stop();else q('vc').classList.remove('on')};
 q('vmute').onclick=()=>{if(!S)return;S.muted=!S.muted;
   q('vmute').textContent=S.muted?'Включить микрофон':'Выключить микрофон'};

@@ -15,6 +15,7 @@ import hmac
 import io
 import json
 import os
+import re
 import time
 import zipfile
 from urllib.parse import parse_qsl
@@ -44,7 +45,40 @@ VOICE_FREE_SEC = 3 * 60                          # лимит одного ра�
 VOICE_FREE_SLOTS = int(os.getenv("VOICE_FREE_SLOTS", "3"))   # одновременных разговоров без Premium
 voice_free: set = set()
 VOICE_SYSTEM = ("Ты живой дружелюбный собеседник в голосовом разговоре. Говори на языке собеседника, "
-                "естественно и коротко, без списков и разметки. Ты ИИ и не выдаёшь себя за человека.")
+                "естественно и коротко, без списков и разметки. Ты ИИ и не выдаёшь себя за человека. "
+                "Если просят сделать сайт, бота, скрипт или программу, уточни только суть, если она не названа, "
+                "и вызови create_project. "
+                "Не говори, что проект готов, пока не придёт системное сообщение об отправке. "
+                "Других действий, кроме написания файлов проекта (запускать их ты не можешь), выполнять ты не умеешь и не обещай их.")
+SITE_TOOL = {"name": "create_project",
+             "description": "Написать сайт, Telegram-бота, скрипт или программу и прислать файлы в чат бота.",
+             "parameters": {"type": "OBJECT", "required": ["description"], "properties": {
+                 "description": {"type": "STRING", "description": "Что сделать: вид проекта, функции, язык, стиль"}}}}
+
+
+def project_files(answer: str) -> tuple[dict, str]:
+    """Ответ ИИ -> ({имя файла: код}, пояснения без кода)."""
+    block = re.compile(r"^```([\w+-]*)[ \t]*\n(.*?)^```[ \t]*$", re.S | re.M)
+    ext = {"python": "py", "py": "py", "html": "html", "javascript": "js", "js": "js", "css": "css",
+           "json": "json", "bash": "sh", "php": "php"}
+    if len(re.findall(r"^```", answer, re.M)) % 2:
+        raise ValueError("ответ оборван")
+    files = {}
+    for n, (lang, code) in enumerate(block.findall(answer), 1):
+        m = re.match(r"\s*(?:#|//|<!--|/\*)\s*file:\s*([\w./-]+)", code)
+        if not m and lang in ("bash", "sh") and len(code.strip().splitlines()) < 6:
+            continue                                  # команды запуска остаются в пояснениях
+        default = "index.html" if lang == "html" else f"file{n}.{ext.get(lang, 'txt')}"
+        name = "/".join(p for p in (m[1] if m else default).split("/") if p not in ("", ".", ".."))[:80]
+        if name in files:
+            name = f"{n}_{name}"
+        files[name or default] = code
+    notes = block.sub(lambda m: m[0] if m[1] in ("bash", "sh") and "file:" not in m[2] else "", answer)
+    return files, re.sub(r"\n{3,}", "\n\n", notes).strip()
+
+
+site_busy: set = set()
+site_tasks: set = set()
 voice_busy: set = set()
 
 SYSTEM = (
@@ -284,6 +318,69 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
             return web.json_response({"ok": False, "error": f"Ошибка: {e}"[:200]})
 
     # ---------- Голосовой разговор: браузер <-> бот <-> Gemini Live ----------
+    async def tell(ws, state, event: str, note: str) -> None:
+        """Сообщает о сайте экрану и собеседнику, если разговор ещё идёт."""
+        try:
+            if not ws.closed:
+                await ws.send_json({"site": event})
+                await state["up"].send_json({"realtimeInput": {"text": f"[Система] {note} Скажи об этом коротко."}})
+        except (ClientError, ConnectionError, RuntimeError):
+            pass
+
+    async def make_site(uid: int, what: str, ws, state) -> None:
+        try:
+            if log_fn:
+                log_fn(uid, "🎙 Проект голосом", what)
+            prompt = ("Сделай готовый к запуску проект по заданию. Каждый файл целиком, отдельным блоком, "
+                      "с именем в первой строке. Сайт делай одним index.html. Для бота добавь requirements.txt, "
+                      "токены бери из переменных окружения. В конце коротко напиши, как запустить. Задание: " + what)
+            answer = await ask_ai([{"role": "user", "content": prompt}], SYSTEM, uid=uid, timeout=180, task="code")
+            files, notes = project_files(answer)
+            if answer.startswith("⚠️") or not files:
+                raise ValueError(answer[:200])
+            if len(files) == 1:
+                name, code = next(iter(files.items()))
+                data, name = code.encode("utf-8"), os.path.basename(name)
+            else:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    for fname, code in files.items():
+                        z.writestr(fname, code)
+                data, name = buf.getvalue(), "project.zip"
+            await bot.send_document(uid, BufferedInputFile(data, filename=name), caption="✅ Ваш проект готов.")
+            if notes:
+                await bot.send_message(uid, notes[:4000], parse_mode=None)
+            await tell(ws, state, "done", "Файлы проекта отправлены в чат бота.")
+        except Exception as e:
+            print("Сайт голосом: не получилось", uid, e)
+            try:
+                await bot.send_message(uid, "⚠️ Не получилось сделать проект. Попробуйте попросить ещё раз.")
+            except Exception:
+                pass
+            await tell(ws, state, "fail", "Проект сделать не получилось.")
+        finally:
+            site_busy.discard(uid)
+
+    async def run_tools(calls: list, uid: int, ws, state) -> None:
+        replies = []
+        for c in calls:
+            what = str((c.get("args") or {}).get("description") or "")[:2000]
+            if c.get("name") != "create_project" or not what:
+                result = "Не понял задание, уточни у пользователя."
+            elif not has_full_ai(uid):
+                result = "Создание проектов доступно только с Premium (команда /premium)."
+            elif uid in site_busy:
+                result = "Предыдущий проект ещё пишется."
+            else:
+                site_busy.add(uid)
+                task = asyncio.create_task(make_site(uid, what, ws, state))  # переживает конец звонка
+                site_tasks.add(task)
+                task.add_done_callback(site_tasks.discard)
+                await ws.send_json({"site": "start"})
+                result = "Начал писать. Файл придёт в чат бота через пару минут, он ещё не готов."
+            replies.append({"id": c.get("id"), "name": c.get("name"), "response": {"result": result}})
+        await state["up"].send_json({"toolResponse": {"functionResponses": replies}})
+
     async def voice(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25, max_msg_size=1 << 20)
         await ws.prepare(req)
@@ -339,6 +436,8 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
                             if m.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
                                 continue
                             d = json.loads(m.data)
+                            if "toolCall" in d:
+                                await run_tools(d["toolCall"].get("functionCalls") or [], uid, ws, state)
                             if "serverContent" in d:
                                 await ws.send_json(d["serverContent"])
                             r = d.get("sessionResumptionUpdate") or {}
@@ -384,6 +483,7 @@ def setup(app, dp, bot, token, base_url, ask_ai, has_full_ai, user_ai_pick, prov
                         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
                             "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE_NAME}}}},
                         "systemInstruction": {"parts": [{"text": VOICE_SYSTEM}]},
+                        "tools": [{"functionDeclarations": [SITE_TOOL]}],
                         "inputAudioTranscription": {}, "outputAudioTranscription": {},
                         "contextWindowCompression": {"slidingWindow": {}},
                         "sessionResumption": {"handle": handle} if handle else {}}})
